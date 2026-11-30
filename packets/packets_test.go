@@ -792,3 +792,33 @@ func TestReadPacketRejectsUnreadBodyBytes(t *testing.T) {
 		t.Errorf("error = %v, want ErrUnexpectedBodyData", err)
 	}
 }
+
+func TestReadPacketConnackReservedReturnCodeRejected(t *testing.T) {
+	// CONNACK (0x20), remaining length 2, acknowledge flags 0x00, then a
+	// reserved Connect Return code (0x06-0xff per MQTT 3.1.1 section 3.2.2.3).
+	for _, rc := range []byte{0x06, 0x7f, 0xff} {
+		wire := []byte{0x20, 0x02, 0x00, rc}
+		_, err := ReadPacket(bytes.NewReader(wire))
+		if !errors.Is(err, ErrReservedConnackReturnCode) {
+			t.Fatalf("return code %#x: expected ErrReservedConnackReturnCode, got %v", rc, err)
+		}
+	}
+}
+
+func TestReadPacketConnackValidReturnCodesAccepted(t *testing.T) {
+	// Valid Connect Return codes 0x00-0x05 must continue to parse.
+	for rc := byte(0x00); rc <= 0x05; rc++ {
+		wire := []byte{0x20, 0x02, 0x00, rc}
+		packet, err := ReadPacket(bytes.NewReader(wire))
+		if err != nil {
+			t.Fatalf("return code %#x: expected acceptance, got %v", rc, err)
+		}
+		ca, ok := packet.(*ConnackPacket)
+		if !ok {
+			t.Fatalf("return code %#x: expected *ConnackPacket, got %T", rc, packet)
+		}
+		if ca.ReturnCode != rc {
+			t.Fatalf("return code %#x: parsed ReturnCode = %#x", rc, ca.ReturnCode)
+		}
+	}
+}

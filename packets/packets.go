@@ -109,6 +109,7 @@ var (
 	ErrorProtocolViolation            = errors.New("protocol Violation")
 	ErrPacketTooLarge                 = errors.New("incoming packet exceeds configured maximum size")
 	ErrUnexpectedBodyData             = errors.New("unexpected data at end of packet body")
+	ErrReservedConnackReturnCode      = errors.New("reserved CONNACK return code")
 )
 
 // ConnErrors is a map of the errors codes constants for Connect()
