@@ -63,6 +63,13 @@ func (ca *ConnackPacket) Unpack(b io.Reader) error {
 		return err
 	}
 
+	// MQTT 3.1.1 section 3.2.2.3 reserves return codes 0x06 through 0xff;
+	// only 0x00 through 0x05 are defined. Reject reserved values as a
+	// protocol error rather than surfacing an undefined result to the caller.
+	if ca.ReturnCode > 0x05 {
+		return fmt.Errorf("reserved CONNACK return code 0x%02x", ca.ReturnCode)
+	}
+
 	return nil
 }
 
