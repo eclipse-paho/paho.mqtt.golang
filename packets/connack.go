@@ -62,6 +62,13 @@ func (ca *ConnackPacket) Unpack(b io.Reader) error {
 	if err != nil {
 		return err
 	}
+	// MQTT 3.1.1 section 3.2.2.3 defines Connect Return codes 0x00-0x05 and
+	// reserves 0x06-0xff for future use. A reserved value is a malformed
+	// broker response and must not be surfaced to the caller as a parsed
+	// result.
+	if ca.ReturnCode > ErrRefusedNotAuthorised {
+		return fmt.Errorf("%w: %d", ErrReservedConnackReturnCode, ca.ReturnCode)
+	}
 
 	return nil
 }
