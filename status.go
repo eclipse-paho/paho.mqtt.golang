@@ -120,7 +120,8 @@ type connectionStatus struct {
 	// will need to know when the action is complete (e.g. the user calls `Disconnect()` whilst the status is
 	// `connecting`). `actionCompleted` will be set whenever we move into one of the above statues and the channel
 	// returned to anything else requesting a status change. The channel will be closed when the operation is complete.
-	actionCompleted chan struct{} // Only valid whilst status is Connecting or Reconnecting; will be closed when connection completed (success or failure)
+	actionCompleted     chan struct{} // Only valid whilst status is Connecting or Reconnecting; will be closed when connection completed (success or failure)
+	disconnectCompleted chan struct{} // Non-nil whilst status is disconnecting; closed when disconnection completes
 }
 
 // ConnectionStatus returns the connection status.
@@ -192,14 +193,18 @@ func (c *connectionStatus) Disconnecting() (disconnectCompletedFn, error) {
 	}
 	if c.status == disconnecting { // Need to wait for existing process to complete
 		c.willReconnect = false // Ensure that the existing disconnect process will not reconnect
-		disConnectDone := c.actionCompleted
+		disConnectDone := c.disconnectCompleted
 		c.Unlock()
-		<-disConnectDone                   // Wait for existing operation to complete
+		if disConnectDone != nil {
+			<-disConnectDone // Wait for existing operation to complete
+		}
 		return nil, errAlreadyDisconnected // Well we are now!
 	}
 
 	prevStatus := c.status
 	c.status = disconnecting
+	// Publish the disconnect completion channel before unlocking so concurrent callers wait on it cleanly (#811).
+	c.disconnectCompleted = make(chan struct{})
 
 	// We may need to wait for connection/reconnection process to complete (they should regularly check the status)
 	if prevStatus == connecting || prevStatus == reconnecting {
@@ -207,14 +212,26 @@ func (c *connectionStatus) Disconnecting() (disconnectCompletedFn, error) {
 		c.Unlock() // Safe because the only way to leave the disconnecting status is via this function
 		<-connectDone
 
+		c.Lock()
 		if prevStatus == reconnecting && !c.willReconnect {
+			c.status = disconnected
+			c.completeDisconnect()
+			c.Unlock()
 			return nil, errAlreadyDisconnected // Following connectionLost process we will be disconnected
 		}
-		c.Lock()
+		c.Unlock()
+		return c.disconnectionCompleted, nil
 	}
-	c.actionCompleted = make(chan struct{})
 	c.Unlock()
 	return c.disconnectionCompleted, nil
+}
+
+// completeDisconnect closes and clears disconnectCompleted. Caller must hold c.Lock().
+func (c *connectionStatus) completeDisconnect() {
+	if c.disconnectCompleted != nil {
+		close(c.disconnectCompleted)
+		c.disconnectCompleted = nil
+	}
 }
 
 // disconnectionCompleted is an internal function (it is returned by functions that set the status to disconnecting)
@@ -222,8 +239,7 @@ func (c *connectionStatus) disconnectionCompleted() {
 	c.Lock()
 	defer c.Unlock()
 	c.status = disconnected
-	close(c.actionCompleted) // Alert anything waiting on the connection process to complete
-	c.actionCompleted = nil
+	c.completeDisconnect() // Alert anything waiting on the disconnection process to complete
 }
 
 // ConnectionLost - should be called when the connection is lost.
@@ -245,6 +261,7 @@ func (c *connectionStatus) ConnectionLost(willReconnect bool) (connectionLostHan
 	c.willReconnect = willReconnect
 	prevStatus := c.status
 	c.status = disconnecting
+	c.disconnectCompleted = make(chan struct{})
 
 	// There is a slight possibility that a connection attempt is in progress (connection up and goroutines started but
 	// status not yet changed). By changing the status we ensure that process will exit cleanly
@@ -255,6 +272,7 @@ func (c *connectionStatus) ConnectionLost(willReconnect bool) (connectionLostHan
 		c.Lock()
 		if !willReconnect {
 			// In this case the connection will always be aborted so there is nothing more for us to do
+			c.completeDisconnect()
 			return nil, errAlreadyDisconnected
 		}
 	}
@@ -273,6 +291,7 @@ func (c *connectionStatus) getConnectionLostHandler(reconnectRequested bool) con
 		// `Disconnecting()` may have been called while the disconnection was being processed (this makes it permanent!)
 		if !c.willReconnect || !proceed {
 			c.status = disconnected
+			c.completeDisconnect()
 			close(c.actionCompleted) // Alert anything waiting on the connection process to complete
 			c.actionCompleted = nil
 			if !reconnectRequested || !proceed {
@@ -282,6 +301,7 @@ func (c *connectionStatus) getConnectionLostHandler(reconnectRequested bool) con
 		}
 
 		c.status = reconnecting
+		c.completeDisconnect()
 		return c.connected, nil // Note that c.actionCompleted is still live and will be closed in connected
 	}
 }
