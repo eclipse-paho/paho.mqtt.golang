@@ -287,6 +287,74 @@ func Test_AbortedReConnection(t *testing.T) {
 	}
 }
 
+// Test_SecondDisconnectDuringAbortedConnection checks that a second call to Disconnecting, made whilst the first is
+// waiting for a connection attempt to complete, always waits for the disconnection to complete (and does not block
+// forever on a nil channel) - see issue #811.
+func Test_SecondDisconnectDuringAbortedConnection(t *testing.T) {
+	t.Parallel()
+	for i := 0; i < 100; i++ {
+		s := connectionStatus{}
+		cf, err := s.Connecting()
+		if err != nil {
+			t.Fatalf("Error connecting: %v", err)
+		}
+
+		// First Disconnect blocks until the connection attempt completes
+		firstDf := make(chan disconnectCompletedFn, 1)
+		go func() {
+			dfFn, err := s.Disconnecting()
+			if err != nil {
+				t.Errorf("Did not expect an error: %v", err)
+			}
+			firstDf <- dfFn
+		}()
+		for s.ConnectionStatus() != disconnecting {
+			time.Sleep(time.Microsecond)
+		}
+
+		// Complete the connection attempt and then immediately call Disconnecting again (racing the first call)
+		if err = cf(true); err != errAbortConnection {
+			t.Fatalf("Expected errAbortConnection got: %v", err)
+		}
+		secondErr := make(chan error, 1)
+		go func() {
+			dfFn, err := s.Disconnecting()
+			if dfFn != nil {
+				t.Errorf("Did not expect a function from second Disconnecting call")
+			}
+			secondErr <- err
+		}()
+
+		var dfFn disconnectCompletedFn
+		select {
+		case dfFn = <-firstDf:
+		case <-time.After(time.Second):
+			t.Fatalf("Timeout waiting for first Disconnecting to return")
+		}
+		if dfFn == nil {
+			t.Fatalf("Expected function from first Disconnecting call")
+		}
+		select {
+		case err = <-secondErr:
+			t.Fatalf("Second Disconnecting must block until disconnection completes: %v", err)
+		default:
+		}
+
+		dfFn()
+		select {
+		case err = <-secondErr:
+			if err != errAlreadyDisconnected {
+				t.Fatalf("Expected errAlreadyDisconnected got: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("Second Disconnecting did not return after disconnection completed")
+		}
+		if s.ConnectionStatus() != disconnected {
+			t.Fatalf("Expected disconnected; got: %v", s.ConnectionStatus())
+		}
+	}
+}
+
 // Test_ConnectionLostDuringConnect don't really expect this to happen due to connMu
 // If it does happen and reconnect is true the results would not be great
 func Test_ConnectionLostDuringConnect(t *testing.T) {

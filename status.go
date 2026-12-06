@@ -154,16 +154,29 @@ func (c *connectionStatus) Connecting() (connCompletedFn, error) {
 	}
 	c.status = connecting
 	c.actionCompleted = make(chan struct{})
-	return c.connected, nil
+	return c.getConnectedFn(), nil
+}
+
+// getConnectedFn is an internal function. It returns a function that will call `connected` with the current
+// `actionCompleted` channel (which is closed when the connection attempt completes).
+// Must be called with the lock held.
+func (c *connectionStatus) getConnectedFn() connCompletedFn {
+	connectDone := c.actionCompleted
+	return func(success bool) error {
+		return c.connected(success, connectDone)
+	}
 }
 
 // connected is an internal function (it is returned by functions that set the status to connecting or reconnecting,
 // calling it completes the operation). `success` is used to indicate whether the operation was successfully completed.
-func (c *connectionStatus) connected(success bool) error {
+// `connectDone` is the channel that was created when the operation began; it will be closed.
+func (c *connectionStatus) connected(success bool, connectDone chan struct{}) error {
 	c.Lock()
 	defer func() {
-		close(c.actionCompleted) // Alert anything waiting on the connection process to complete
-		c.actionCompleted = nil  // Be tidy
+		close(connectDone) // Alert anything waiting on the connection process to complete
+		if c.actionCompleted == connectDone {
+			c.actionCompleted = nil // Be tidy (Disconnecting may have already replaced the channel)
+		}
 		c.Unlock()
 	}()
 
@@ -204,13 +217,24 @@ func (c *connectionStatus) Disconnecting() (disconnectCompletedFn, error) {
 	// We may need to wait for connection/reconnection process to complete (they should regularly check the status)
 	if prevStatus == connecting || prevStatus == reconnecting {
 		connectDone := c.actionCompleted
+		// Create the channel that signals completion of the disconnection before unlocking so that any concurrent
+		// call to Disconnecting will always find a valid channel to wait on.
+		disconnectDone := make(chan struct{})
+		c.actionCompleted = disconnectDone
 		c.Unlock() // Safe because the only way to leave the disconnecting status is via this function
 		<-connectDone
 
+		c.Lock()
 		if prevStatus == reconnecting && !c.willReconnect {
+			close(disconnectDone) // Release anything waiting on this disconnection
+			if c.actionCompleted == disconnectDone {
+				c.actionCompleted = nil
+			}
+			c.Unlock()
 			return nil, errAlreadyDisconnected // Following connectionLost process we will be disconnected
 		}
-		c.Lock()
+		c.Unlock()
+		return c.disconnectionCompleted, nil
 	}
 	c.actionCompleted = make(chan struct{})
 	c.Unlock()
@@ -282,7 +306,7 @@ func (c *connectionStatus) getConnectionLostHandler(reconnectRequested bool) con
 		}
 
 		c.status = reconnecting
-		return c.connected, nil // Note that c.actionCompleted is still live and will be closed in connected
+		return c.getConnectedFn(), nil // Note that c.actionCompleted is still live and will be closed in connected
 	}
 }
 
