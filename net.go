@@ -73,6 +73,13 @@ func connectMQTT(conn io.ReadWriter, cm *packets.ConnectPacket, protocolVersion 
 		cm.ProtocolVersion = 4
 	}
 
+	// MQTT-3.1.3-7: a client that sends an empty ClientId must also set
+	// CleanSession. Report it the way a broker would (identifier rejected)
+	// instead of sending an invalid CONNECT packet.
+	if len(cm.ClientIdentifier) == 0 && !cm.CleanSession {
+		return packets.ErrRefusedIDRejected, false, nil
+	}
+
 	if err := cm.Write(conn); err != nil {
 		logger.Error("connectMQTT write error", slog.String("error", err.Error()), slog.String("component", string(CLI)))
 		return packets.ErrNetworkError, false, err

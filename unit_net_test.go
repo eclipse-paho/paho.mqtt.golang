@@ -29,10 +29,48 @@ func Test_connectMQTT_rejectsOversizedConnack(t *testing.T) {
 	// one-byte limit must reject the packet before attempting to read the body.
 	conn := bytes.NewBuffer([]byte{0x20, 0x02})
 	connectPacket := packets.NewControlPacket(packets.Connect).(*packets.ConnectPacket)
+	connectPacket.ClientIdentifier = "test"
 
 	_, _, err := connectMQTT(conn, connectPacket, 4, noopSLogger, 1)
 	if !errors.Is(err, packets.ErrPacketTooLarge) {
 		t.Fatalf("expected ErrPacketTooLarge, got %v", err)
+	}
+}
+
+func Test_connectMQTT_emptyClientIDNeedsCleanSession(t *testing.T) {
+	for _, protocolVersion := range []uint{3, 4} {
+		// Empty ClientId with CleanSession=false: rejected, nothing written.
+		var out bytes.Buffer
+		cp := packets.NewControlPacket(packets.Connect).(*packets.ConnectPacket)
+		cp.CleanSession = false
+		rc, sessionPresent, err := connectMQTT(&out, cp, protocolVersion, noopSLogger, 0)
+		if err != nil || rc != packets.ErrRefusedIDRejected || sessionPresent {
+			t.Fatalf("v%d: got rc=%d sessionPresent=%v err=%v, want ErrRefusedIDRejected", protocolVersion, rc, sessionPresent, err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("v%d: invalid CONNECT packet was written (%d bytes)", protocolVersion, out.Len())
+		}
+
+		// Empty ClientId with CleanSession=true is valid and is sent.
+		conn := &bytes.Buffer{}
+		cp = packets.NewControlPacket(packets.Connect).(*packets.ConnectPacket)
+		cp.CleanSession = true
+		connack := packets.NewControlPacket(packets.Connack).(*packets.ConnackPacket)
+		var reply bytes.Buffer
+		if err := connack.Write(&reply); err != nil {
+			t.Fatal(err)
+		}
+		rw := struct {
+			io.Reader
+			io.Writer
+		}{&reply, conn}
+		rc, _, err = connectMQTT(rw, cp, protocolVersion, noopSLogger, 0)
+		if err != nil || rc != packets.Accepted {
+			t.Fatalf("v%d: CleanSession=true: got rc=%d err=%v, want Accepted", protocolVersion, rc, err)
+		}
+		if conn.Len() == 0 {
+			t.Fatalf("v%d: CONNECT packet was not written", protocolVersion)
+		}
 	}
 }
 
