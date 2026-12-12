@@ -257,7 +257,7 @@ func (c *client) Connect() Token {
 	connectionUp, err := c.status.Connecting()
 	if err != nil {
 		if err == errAlreadyConnectedOrReconnecting && c.options.AutoReconnect {
-			// When reconnection is active, we don't consider calls to Connect to be an error (mainly for compatability)
+			// When reconnection is active, we don't consider calls to Connect to be an error (mainly for compatibility)
 			c.logger.Info("Connect() called but not disconnected", slog.String("component", string(CLI)))
 
 			t.returnCode = packets.Accepted
