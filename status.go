@@ -211,15 +211,6 @@ func (c *connectionStatus) Disconnecting() (disconnectCompletedFn, error) {
 		connectDone := c.actionCompleted
 		c.Unlock() // Safe because the only way to leave the disconnecting status is via this function
 		<-connectDone
-
-		c.Lock()
-		if prevStatus == reconnecting && !c.willReconnect {
-			c.status = disconnected
-			c.completeDisconnect()
-			c.Unlock()
-			return nil, errAlreadyDisconnected // Following connectionLost process we will be disconnected
-		}
-		c.Unlock()
 		return c.disconnectionCompleted, nil
 	}
 	c.Unlock()
@@ -272,6 +263,7 @@ func (c *connectionStatus) ConnectionLost(willReconnect bool) (connectionLostHan
 		c.Lock()
 		if !willReconnect {
 			// In this case the connection will always be aborted so there is nothing more for us to do
+			c.status = disconnected
 			c.completeDisconnect()
 			return nil, errAlreadyDisconnected
 		}

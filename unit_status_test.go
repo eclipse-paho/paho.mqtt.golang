@@ -325,9 +325,6 @@ func Test_ConnectionLostDuringConnect(t *testing.T) {
 	if err != errAbortConnection {
 		t.Fatalf("Expected errAbortConnection got: %v", err)
 	}
-	if s.ConnectionStatus() != disconnecting {
-		t.Fatalf("Expected disconnecting; got: %v", s.ConnectionStatus())
-	}
 
 	select {
 	case err = <-clErr:
@@ -336,6 +333,22 @@ func Test_ConnectionLostDuringConnect(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("Timeout waiting for goroutine to complete")
+	}
+
+	if s.ConnectionStatus() != disconnected {
+		t.Fatalf("Expected disconnected after ConnectionLost(false); got: %v", s.ConnectionStatus())
+	}
+
+	// Ensure a fresh connection can start cleanly once the aborted connect finishes.
+	cf2, err := s.Connecting()
+	if err != nil {
+		t.Fatalf("Expected fresh Connecting() to succeed; got: %v", err)
+	}
+	if err = cf2(true); err != nil {
+		t.Fatalf("Expected fresh connection to succeed; got: %v", err)
+	}
+	if s.ConnectionStatus() != connected {
+		t.Fatalf("Expected connected; got: %v", s.ConnectionStatus())
 	}
 }
 
@@ -374,6 +387,7 @@ func Test_ConcurrentDisconnectingDuringConnectDoesNotBlockOnNilChannel(t *testin
 		t.Fatalf("Expected errAbortConnection; got: %v", err)
 	}
 
+	// Verify the transitional state: actionCompleted is cleared while disconnectCompleted remains active.
 	var dfFn disconnectCompletedFn
 	select {
 	case err = <-firstErr:
@@ -384,6 +398,17 @@ func Test_ConcurrentDisconnectingDuringConnectDoesNotBlockOnNilChannel(t *testin
 	case <-time.After(time.Second):
 		t.Fatalf("Timeout waiting for first Disconnecting")
 	}
+
+	s.Lock()
+	if s.actionCompleted != nil {
+		s.Unlock()
+		t.Fatalf("Expected actionCompleted to remain nil during disconnecting")
+	}
+	if s.disconnectCompleted == nil {
+		s.Unlock()
+		t.Fatalf("Expected disconnectCompleted to be non-nil during disconnecting")
+	}
+	s.Unlock()
 
 	// Second Disconnecting() arrives while still in disconnecting and actionCompleted is nil.
 	secondDone := make(chan error, 1)
@@ -414,6 +439,116 @@ func Test_ConcurrentDisconnectingDuringConnectDoesNotBlockOnNilChannel(t *testin
 		t.Fatalf("Timeout waiting for second Disconnecting")
 	}
 
+	if s.ConnectionStatus() != disconnected {
+		t.Fatalf("Expected disconnected; got: %v", s.ConnectionStatus())
+	}
+}
+
+// Test_ConcurrentDisconnectingDuringReconnectPerformsCleanup verifies that when two
+// Disconnecting() calls arrive concurrently while reconnecting, the first caller still
+// receives the disconnectionCompleted callback to perform teardown before the second
+// caller is released and a fresh connection is permitted.
+func Test_ConcurrentDisconnectingDuringReconnectPerformsCleanup(t *testing.T) {
+	t.Parallel()
+
+	s := connectionStatus{}
+	cf, err := s.Connecting()
+	if err != nil {
+		t.Fatalf("Error connecting: %v", err)
+	}
+	if err = cf(true); err != nil {
+		t.Fatalf("Error completing connect: %v", err)
+	}
+	lhf, err := s.ConnectionLost(true)
+	if err != nil {
+		t.Fatalf("Error entering ConnectionLost: %v", err)
+	}
+	reconnFn, err := lhf(true)
+	if err != nil {
+		t.Fatalf("Error entering reconnecting: %v", err)
+	}
+	if s.ConnectionStatus() != reconnecting {
+		t.Fatalf("Expected reconnecting; got: %v", s.ConnectionStatus())
+	}
+
+	firstDone := make(chan disconnectCompletedFn, 1)
+	firstErr := make(chan error, 1)
+	go func() {
+		fn, err := s.Disconnecting()
+		firstErr <- err
+		firstDone <- fn
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for s.ConnectionStatus() != disconnecting {
+		if time.Now().After(deadline) {
+			t.Fatalf("Timed out waiting for status=disconnecting")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Second Disconnecting() clears willReconnect while the first is still waiting on reconnect.
+	secondErr := make(chan error, 1)
+	go func() {
+		fn, err := s.Disconnecting()
+		if fn != nil {
+			secondErr <- fmt.Errorf("expected nil disconnectCompletedFn for second caller")
+			return
+		}
+		secondErr <- err
+	}()
+
+	deadline = time.Now().Add(time.Second)
+	for {
+		s.Lock()
+		cleared := !s.willReconnect
+		s.Unlock()
+		if cleared {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Timed out waiting for second Disconnecting to clear willReconnect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err = reconnFn(true); err != errAbortConnection {
+		t.Fatalf("Expected errAbortConnection; got: %v", err)
+	}
+
+	var dfFn disconnectCompletedFn
+	select {
+	case err = <-firstErr:
+		if err != nil {
+			t.Fatalf("Expected first Disconnecting to succeed for cleanup; got: %v", err)
+		}
+		dfFn = <-firstDone
+		if dfFn == nil {
+			t.Fatalf("Expected non-nil disconnectCompletedFn for first caller")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Timeout waiting for first Disconnecting")
+	}
+
+	if s.ConnectionStatus() != disconnecting {
+		t.Fatalf("Expected status to stay disconnecting until cleanup completes; got: %v", s.ConnectionStatus())
+	}
+	select {
+	case err = <-secondErr:
+		t.Fatalf("Second Disconnecting returned before cleanup completed: %v", err)
+	default:
+	}
+
+	dfFn()
+
+	select {
+	case err = <-secondErr:
+		if err != errAlreadyDisconnected {
+			t.Fatalf("Expected errAlreadyDisconnected for second caller; got: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Timeout waiting for second Disconnecting")
+	}
 	if s.ConnectionStatus() != disconnected {
 		t.Fatalf("Expected disconnected; got: %v", s.ConnectionStatus())
 	}
