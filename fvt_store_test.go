@@ -20,13 +20,23 @@ package mqtt
 
 import (
 	"bytes"
+	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/eclipse/paho.mqtt.golang/packets"
 )
+
+// storedPath returns the canonical file that holds key.
+func storedPath(t *testing.T, f *FileStore, key string) string {
+	t.Helper()
+	return filepath.Join(f.directory, key+msgExt)
+}
 
 /**********************************************
  **** A mock store implementation for test ****
@@ -124,9 +134,10 @@ func Test_FileStore_Close(t *testing.T) {
 }
 
 func Test_FileStore_write(t *testing.T) {
-	storedir := "/tmp/TestStore/_write"
+	storedir := t.TempDir()
 	f := NewFileStore(storedir)
 	f.Open()
+	defer f.Close()
 
 	pm := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
 	pm.Qos = 1
@@ -137,16 +148,30 @@ func Test_FileStore_write(t *testing.T) {
 	key := inboundKeyFromMID(pm.MessageID)
 	f.Put(key, pm)
 
-	if !exists(storedir + "/i.91.msg") {
+	msgPath := storedPath(t, f, key)
+	name := filepath.Base(msgPath)
+	if name != key+msgExt {
+		t.Fatalf("message file %q does not use the canonical name %q", name, key+msgExt)
+	}
+	f.RLock()
+	sequence := f.sequences[key]
+	f.RUnlock()
+	if sequence == 0 {
+		t.Fatalf("message %q has no recorded sequence", key)
+	}
+	if !exists(filepath.Join(storedir, sequenceIndexName)) {
+		t.Fatalf("sequence index was not written")
+	}
+	if f.Get(key) == nil {
 		t.Fatalf("message not in store")
 	}
-
 }
 
 func Test_FileStore_Get(t *testing.T) {
-	storedir := "/tmp/TestStore/_get"
+	storedir := t.TempDir()
 	f := NewFileStore(storedir)
 	f.Open()
+	defer f.Close()
 	pm := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
 	pm.Qos = 1
 	pm.TopicName = "/a/b/c"
@@ -156,7 +181,7 @@ func Test_FileStore_Get(t *testing.T) {
 	key := outboundKeyFromMID(pm.MessageID)
 	f.Put(key, pm)
 
-	if !exists(storedir + "/o.120.msg") {
+	if !exists(storedPath(t, f, key)) {
 		t.Fatalf("message not in store")
 	}
 
@@ -203,9 +228,10 @@ func Test_FileStore_Get(t *testing.T) {
 }
 
 func Test_FileStore_Get_Corrupted(t *testing.T) {
-	storedir := "/tmp/TestStore/_get_error"
+	storedir := t.TempDir()
 	f := NewFileStore(storedir)
 	f.Open()
+	defer f.Close()
 	pm := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
 	pm.Qos = 1
 	pm.TopicName = "/a/b/c"
@@ -247,11 +273,11 @@ func Test_FileStore_Get_Corrupted(t *testing.T) {
 		t.Fatalf("corrupt message left in store")
 	}
 
-	if !exists(storedir + "/o.120.CORRUPT") {
+	if !exists(storedir + "/o.120.msg.CORRUPT") {
 		t.Fatalf("corrupt message not archived")
 	}
 
-	contents, err := ioutil.ReadFile(storedir + "/o.120.CORRUPT")
+	contents, err := ioutil.ReadFile(storedir + "/o.120.msg.CORRUPT")
 	chkerr(err)
 
 	if !bytes.Equal(exp, contents) {
@@ -305,7 +331,7 @@ func Test_FileStore_Get_UnreadableFileArchived(t *testing.T) {
 	key := outboundKeyFromMID(pm.MessageID)
 	f.Put(key, pm)
 
-	msgPath := storedir + "/o.42.msg"
+	msgPath := storedPath(t, f, key)
 	if !exists(msgPath) {
 		t.Fatalf("message was not stored")
 	}
@@ -331,15 +357,16 @@ func Test_FileStore_Get_UnreadableFileArchived(t *testing.T) {
 	if exists(msgPath) {
 		t.Fatal("unreadable message should have been moved out of the store")
 	}
-	if !exists(storedir + "/o.42.CORRUPT") {
+	if !exists(msgPath + corruptExt) {
 		t.Fatal("unreadable message should have been archived as .CORRUPT")
 	}
 }
 
 func Test_FileStore_All(t *testing.T) {
-	storedir := "/tmp/TestStore/_all"
+	storedir := t.TempDir()
 	f := NewFileStore(storedir)
 	f.Open()
+	defer f.Close()
 	pm := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
 	pm.Qos = 2
 	pm.TopicName = "/t/r/v"
@@ -360,10 +387,264 @@ func Test_FileStore_All(t *testing.T) {
 	}
 }
 
-func Test_FileStore_Del(t *testing.T) {
-	storedir := "/tmp/TestStore/_del"
+// Test_FileStore_All_ExternalFile verifies a canonical message file created after Open is listed
+// and retrievable without reopening the store.
+func Test_FileStore_All_ExternalFile(t *testing.T) {
+	storedir := t.TempDir()
 	f := NewFileStore(storedir)
 	f.Open()
+	defer f.Close()
+
+	key := outboundKeyFromMID(33)
+	file, err := os.Create(filepath.Join(storedir, key+msgExt))
+	if err != nil {
+		t.Fatalf("create external message: %v", err)
+	}
+	if err := testPacket(33, "external").Write(file); err != nil {
+		t.Fatalf("write external message: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close external message: %v", err)
+	}
+
+	if keys := f.All(); len(keys) != 1 || keys[0] != key {
+		t.Fatalf("external message not listed: got %v, want [%s]", keys, key)
+	}
+	if f.Get(key) == nil {
+		t.Fatalf("external message not retrieved")
+	}
+}
+
+// Test_FileStore_ArchiveFailureKeepsMessageDeletable verifies that a failed archival move does not
+// drop the store's knowledge of the file: the message is still listed and Del can remove it.
+func Test_FileStore_ArchiveFailureKeepsMessageDeletable(t *testing.T) {
+	storedir := t.TempDir()
+	f := NewFileStore(storedir)
+	f.Open()
+	defer f.Close()
+
+	key := outboundKeyFromMID(44)
+	f.Put(key, testPacket(44, "broken"))
+	msgPath := storedPath(t, f, key)
+
+	// Make the message unreadable and block the archival rename with a directory at its target.
+	if err := os.WriteFile(msgPath, []byte{0x32}, 0600); err != nil {
+		t.Fatalf("corrupt message: %v", err)
+	}
+	if err := os.Mkdir(msgPath+corruptExt, 0700); err != nil {
+		t.Fatalf("create archival blocker: %v", err)
+	}
+
+	if m := f.Get(key); m != nil {
+		t.Fatalf("corrupted message retrieved from store")
+	}
+	if !exists(msgPath) {
+		t.Fatalf("message file was removed although archival failed")
+	}
+	f.RLock()
+	_, tracked := f.sequences[key]
+	f.RUnlock()
+	if !tracked {
+		t.Fatalf("sequence entry was dropped although archival failed")
+	}
+	if keys := f.All(); len(keys) != 1 || keys[0] != key {
+		t.Fatalf("message not listed after a failed archival: got %v, want [%s]", keys, key)
+	}
+
+	f.Del(key)
+	if exists(msgPath) {
+		t.Fatalf("message file still exists after deletion")
+	}
+}
+
+func testPacket(mid uint16, topic string) packets.ControlPacket {
+	pm := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	pm.Qos = 1
+	pm.TopicName = topic
+	pm.Payload = []byte(fmt.Sprintf("Message %d", mid))
+	pm.MessageID = mid
+	return pm
+}
+
+// Test_FileStore_All_RapidWriteRead covers https://github.com/eclipse-paho/paho.mqtt.golang/issues/799.
+// all() used to order the stored keys by file ModTime alone. A filesystem whose timestamp resolution
+// is coarse (Linux may serve a "coarse" current time and FAT only keeps whole seconds) stamps files
+// written in quick succession identically, leaving the order in which queued QoS 1/2 messages are
+// resent after a reconnect up to directory-read order rather than the order they were published in.
+// The recorded sequence now defines that order, independent of any timestamp.
+func Test_FileStore_All_RapidWriteRead(t *testing.T) {
+	const messageCount = 100
+	const topic = "rapid/write/read"
+
+	storedir := t.TempDir()
+	f := NewFileStore(storedir)
+	f.Open()
+
+	expectedKeys := make([]string, 0, messageCount)
+	for i := 1; i <= messageCount; i++ {
+		mid := uint16(i)
+		key := outboundKeyFromMID(mid)
+		f.Put(key, testPacket(mid, topic))
+		expectedKeys = append(expectedKeys, key)
+	}
+	f.Close()
+
+	// Pin every file to the same timestamp: the worst case a coarse filesystem can produce.
+	pinned := time.Unix(1_700_000_000, 0)
+	entries, err := os.ReadDir(storedir)
+	if err != nil {
+		t.Fatalf("read store directory: %v", err)
+	}
+	for _, entry := range entries {
+		if err := os.Chtimes(filepath.Join(storedir, entry.Name()), pinned, pinned); err != nil {
+			t.Fatalf("pin timestamp of %s: %v", entry.Name(), err)
+		}
+	}
+
+	// Reopen the store so that every assertion below is backed by the files on disk.
+	f = NewFileStore(storedir)
+	f.Open()
+	defer f.Close()
+
+	keys := f.All()
+	if len(keys) != messageCount {
+		t.Fatalf("expected %d stored messages, got %d", messageCount, len(keys))
+	}
+	for i, key := range keys {
+		if key != expectedKeys[i] {
+			t.Fatalf("stored messages out of order at index %d: got key %q, want %q", i, key, expectedKeys[i])
+		}
+		if m := f.Get(key); m == nil {
+			t.Fatalf("message %q was not retrieved from the store", key)
+		}
+	}
+}
+
+// Test_FileStore_Put_SequenceIndex checks the persisted name stays canonical (so older releases
+// can still read the store) while the write order is recorded in the index, and that rewriting a
+// key replaces its file instead of leaving two files behind.
+func Test_FileStore_Put_SequenceIndex(t *testing.T) {
+	storedir := t.TempDir()
+	f := NewFileStore(storedir)
+	f.Open()
+	defer f.Close()
+
+	key := outboundKeyFromMID(7)
+	f.Put(key, testPacket(7, "sequence/write"))
+
+	name := filepath.Base(storedPath(t, f, key))
+	if name != key+msgExt {
+		t.Fatalf("stored file %q does not use the canonical name %q", name, key+msgExt)
+	}
+
+	otherKey := outboundKeyFromMID(8)
+	f.Put(otherKey, testPacket(8, "sequence/write"))
+	f.RLock()
+	first, second := f.sequences[key], f.sequences[otherKey]
+	f.RUnlock()
+	if first == 0 || second == 0 {
+		t.Fatalf("writes were not recorded in the sequence index: %d, %d", first, second)
+	}
+	if second <= first {
+		t.Fatalf("second write got sequence %d, which does not follow the first write's %d", second, first)
+	}
+
+	f.Put(key, testPacket(7, "sequence/write"))
+	if entries, err := os.ReadDir(storedir); err != nil {
+		t.Fatalf("read store directory: %v", err)
+	} else {
+		messageFiles := 0
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), msgExt) {
+				messageFiles++
+			}
+		}
+		if messageFiles != 2 {
+			t.Fatalf("expected 2 message files after replacing a key, got %d", messageFiles)
+		}
+	}
+	if keys := f.All(); len(keys) != 2 {
+		t.Fatalf("expected 2 stored messages after replacing a key, got %v", keys)
+	}
+	f.RLock()
+	replaced := f.sequences[key]
+	f.RUnlock()
+	if replaced <= second {
+		t.Fatalf("rewriting a key got sequence %d, which does not follow %d", replaced, second)
+	}
+}
+
+// Test_FileStore_ResumeContinuesSequence verifies a reopened store keeps writing after the highest
+// sequence already on disk, so messages written after a restart are resent after the older ones.
+func Test_FileStore_ResumeContinuesSequence(t *testing.T) {
+	storedir := t.TempDir()
+	f := NewFileStore(storedir)
+	f.Open()
+	for mid := uint16(1); mid <= 3; mid++ {
+		f.Put(outboundKeyFromMID(mid), testPacket(mid, "resume"))
+	}
+	f.Close()
+
+	f = NewFileStore(storedir)
+	f.Open()
+	defer f.Close()
+	f.Put(outboundKeyFromMID(4), testPacket(4, "resume"))
+
+	want := "o.1,o.2,o.3,o.4"
+	if got := strings.Join(f.All(), ","); got != want {
+		t.Fatalf("reopened store returned %q, want %q", got, want)
+	}
+}
+
+// Test_FileStore_LegacyFilesStillReadable covers stores written by older releases, whose files are
+// named "<key>.msg" with no sequence. They must still be listed and read, and a Put of the same key
+// must record its sequence without changing the canonical file name.
+func Test_FileStore_LegacyFilesStillReadable(t *testing.T) {
+	storedir := t.TempDir()
+	key := inboundKeyFromMID(5)
+	legacyPath := filepath.Join(storedir, key+msgExt)
+	legacy, err := os.Create(legacyPath)
+	if err != nil {
+		t.Fatalf("create legacy message: %v", err)
+	}
+	if err := testPacket(5, "legacy").Write(legacy); err != nil {
+		t.Fatalf("write legacy message: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close legacy message: %v", err)
+	}
+
+	f := NewFileStore(storedir)
+	f.Open()
+	defer f.Close()
+
+	if keys := f.All(); len(keys) != 1 || keys[0] != key {
+		t.Fatalf("legacy message not listed: got %v, want [%s]", keys, key)
+	}
+	if f.Get(key) == nil {
+		t.Fatalf("legacy message not retrieved")
+	}
+
+	f.Put(key, testPacket(5, "legacy"))
+	if !exists(legacyPath) {
+		t.Fatalf("canonical message file was removed")
+	}
+	f.RLock()
+	sequence := f.sequences[key]
+	f.RUnlock()
+	if sequence == 0 {
+		t.Fatalf("rewritten legacy message has no recorded sequence")
+	}
+	if keys := f.All(); len(keys) != 1 || keys[0] != key {
+		t.Fatalf("replaced message not listed once: got %v, want [%s]", keys, key)
+	}
+}
+
+func Test_FileStore_Del(t *testing.T) {
+	storedir := t.TempDir()
+	f := NewFileStore(storedir)
+	f.Open()
+	defer f.Close()
 
 	pm := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
 	pm.Qos = 1
@@ -374,21 +655,26 @@ func Test_FileStore_Del(t *testing.T) {
 	key := inboundKeyFromMID(pm.MessageID)
 	f.Put(key, pm)
 
-	if !exists(storedir + "/i.17.msg") {
+	msgPath := storedPath(t, f, key)
+	if !exists(msgPath) {
 		t.Fatalf("message not in store")
 	}
 
 	f.Del(key)
 
-	if exists(storedir + "/i.17.msg") {
+	if exists(msgPath) {
 		t.Fatalf("message still exists after deletion")
+	}
+	if f.Get(key) != nil {
+		t.Fatalf("deleted message was retrieved from store")
 	}
 }
 
 func Test_FileStore_Reset(t *testing.T) {
-	storedir := "/tmp/TestStore/_reset"
+	storedir := t.TempDir()
 	f := NewFileStore(storedir)
 	f.Open()
+	defer f.Close()
 
 	pm1 := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
 	pm1.Qos = 1
@@ -430,46 +716,26 @@ func Test_FileStore_Reset(t *testing.T) {
 	key5 := inboundKeyFromMID(pm5.MessageID)
 	f.Put(key5, pm5)
 
-	if !exists(storedir + "/i.71.msg") {
-		t.Fatalf("message not in store")
+	paths := []string{
+		storedPath(t, f, key1),
+		storedPath(t, f, key2),
+		storedPath(t, f, key3),
+		storedPath(t, f, key4),
+		storedPath(t, f, key5),
 	}
-
-	if !exists(storedir + "/i.72.msg") {
-		t.Fatalf("message not in store")
-	}
-
-	if !exists(storedir + "/i.73.msg") {
-		t.Fatalf("message not in store")
-	}
-
-	if !exists(storedir + "/i.74.msg") {
-		t.Fatalf("message not in store")
-	}
-
-	if !exists(storedir + "/i.75.msg") {
-		t.Fatalf("message not in store")
+	if keys := f.All(); len(keys) != len(paths) {
+		t.Fatalf("expected %d stored messages before reset, got %v", len(paths), keys)
 	}
 
 	f.Reset()
 
-	if exists(storedir + "/i.71.msg") {
-		t.Fatalf("message still exists after reset")
+	for _, msgPath := range paths {
+		if exists(msgPath) {
+			t.Fatalf("message file %q still exists after reset", filepath.Base(msgPath))
+		}
 	}
-
-	if exists(storedir + "/i.72.msg") {
-		t.Fatalf("message still exists after reset")
-	}
-
-	if exists(storedir + "/i.73.msg") {
-		t.Fatalf("message still exists after reset")
-	}
-
-	if exists(storedir + "/i.74.msg") {
-		t.Fatalf("message still exists after reset")
-	}
-
-	if exists(storedir + "/i.75.msg") {
-		t.Fatalf("message still exists after reset")
+	if keys := f.All(); len(keys) != 0 {
+		t.Fatalf("messages still listed after reset: %v", keys)
 	}
 }
 
