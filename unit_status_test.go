@@ -306,18 +306,22 @@ func Test_ConnectionLostDuringConnect(t *testing.T) {
 	}
 
 	// Another goroutine calls ConnectionLost (don't expect this to every actually happen but...)
-	clErr := make(chan error)
+	type connLostResult struct {
+		fn  connectionLostHandledFn
+		err error
+	}
+	clRes := make(chan connLostResult)
 	go func() {
-		_, err := s.ConnectionLost(false)
-		clErr <- err
+		fn, err := s.ConnectionLost(false)
+		clRes <- connLostResult{fn: fn, err: err}
 	}()
 	time.Sleep(time.Millisecond) // Provide time for Disconnect call to run
 	if s.ConnectionStatus() != disconnecting {
 		t.Fatalf("Expected disconnecting; got: %v", s.ConnectionStatus())
 	}
 	select {
-	case err = <-clErr:
-		t.Fatalf("ConnectionLost must block until connection attempt terminates: %v", err)
+	case res := <-clRes:
+		t.Fatalf("ConnectionLost must block until connection attempt terminates: %v", res.err)
 	default:
 	}
 
@@ -326,17 +330,35 @@ func Test_ConnectionLostDuringConnect(t *testing.T) {
 		t.Fatalf("Expected errAbortConnection got: %v", err)
 	}
 
+	var res connLostResult
 	select {
-	case err = <-clErr:
-		if err != errAlreadyDisconnected {
-			t.Fatalf("Expected errAlreadyDisconnected got: %v", err)
+	case res = <-clRes:
+		if res.err != nil {
+			t.Fatalf("Expected nil error from ConnectionLost(false) so caller can tear down workers; got: %v", res.err)
+		}
+		if res.fn == nil {
+			t.Fatalf("Expected cleanup handler from ConnectionLost(false)")
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("Timeout waiting for goroutine to complete")
 	}
 
+	if s.ConnectionStatus() != disconnecting {
+		t.Fatalf("Expected disconnecting until teardown completes; got: %v", s.ConnectionStatus())
+	}
+	if _, err := s.Connecting(); err == nil {
+		t.Fatalf("Expected Connecting() to fail while workers are still tearing down")
+	}
+
+	reConnFn, err := res.fn(true)
+	if err != nil {
+		t.Fatalf("Expected cleanup handler to finish cleanly; got: %v", err)
+	}
+	if reConnFn != nil {
+		t.Fatalf("Expected nil reconnect handler when willReconnect is false")
+	}
 	if s.ConnectionStatus() != disconnected {
-		t.Fatalf("Expected disconnected after ConnectionLost(false); got: %v", s.ConnectionStatus())
+		t.Fatalf("Expected disconnected after teardown handler completes; got: %v", s.ConnectionStatus())
 	}
 
 	// Ensure a fresh connection can start cleanly once the aborted connect finishes.

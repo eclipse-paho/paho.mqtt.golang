@@ -261,12 +261,6 @@ func (c *connectionStatus) ConnectionLost(willReconnect bool) (connectionLostHan
 		c.Unlock() // Safe because the only way to leave the disconnecting status is via this function
 		<-connectDone
 		c.Lock()
-		if !willReconnect {
-			// In this case the connection will always be aborted so there is nothing more for us to do
-			c.status = disconnected
-			c.completeDisconnect()
-			return nil, errAlreadyDisconnected
-		}
 	}
 	c.actionCompleted = make(chan struct{})
 
