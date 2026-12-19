@@ -215,4 +215,105 @@ func (c *testCommsFns) persistOutbound(packets.ControlPacket) {}
 
 func (c *testCommsFns) persistInbound(packets.ControlPacket) {}
 
+func (c *testCommsFns) pubrecSent(uint16) bool { return false }
+
 func (c *testCommsFns) pingRespReceived() {}
+
+// Test_startIncomingComms_duplicateQoS2Publish - Issue 791 - a QoS 2 PUBLISH that is resent (DUP set) after PUBREC
+// has been sent must not be passed to the application again; PUBREC is resent instead.
+func Test_startIncomingComms_duplicateQoS2Publish(t *testing.T) {
+	const messageID = 9
+	newPublish := func(dup bool) *packets.PublishPacket {
+		p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+		p.Qos, p.Dup, p.MessageID = 2, dup, messageID
+		p.TopicName, p.Payload = "qos2/topic", []byte("payload")
+		return p
+	}
+
+	tests := []struct {
+		name        string
+		acked       bool // the application has acknowledged the first copy (so PUBREC has been sent)
+		dup         bool // DUP flag on the copy received
+		wantDeliver bool
+	}{
+		{name: "resent after pubrec", acked: true, dup: true, wantDeliver: false},
+		{name: "resent before pubrec", acked: false, dup: true, wantDeliver: true},
+		{name: "no dup flag after pubrec", acked: true, dup: false, wantDeliver: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(NewClientOptions()).(*client)
+			c.persist.Open()
+			defer c.persist.Close()
+
+			// First copy has been received (and stored) and passed to the application
+			first := newPublish(false)
+			c.persistInbound(first)
+			if tc.acked {
+				ackFunc(func(*PacketAndToken) {}, c.persist, first, noopSLogger)()
+			}
+
+			var conn bytes.Buffer
+			if err := newPublish(tc.dup).Write(&conn); err != nil {
+				t.Fatal(err)
+			}
+			inboundFromStore := make(chan packets.ControlPacket)
+			close(inboundFromStore)
+			output := startIncomingComms(&conn, c, inboundFromStore, noopSLogger)
+
+			delivered, pubrecs := 0, 0
+		drainOutput:
+			for {
+				select {
+				case msg, ok := <-output:
+					if !ok {
+						break drainOutput
+					}
+					if msg.err != nil && !errors.Is(msg.err, io.EOF) {
+						t.Fatalf("unexpected error: %v", msg.err)
+					}
+					if msg.incomingPub != nil {
+						delivered++
+					}
+					if msg.outbound != nil {
+						if pr, ok := msg.outbound.p.(*packets.PubrecPacket); ok && pr.MessageID == messageID {
+							pubrecs++
+						}
+					}
+				case <-time.After(time.Second):
+					t.Fatal("startIncomingComms did not complete")
+				}
+			}
+
+			if tc.wantDeliver {
+				if delivered != 1 || pubrecs != 0 {
+					t.Errorf("expected publish to be delivered; got %d deliveries and %d PUBREC", delivered, pubrecs)
+				}
+			} else {
+				if delivered != 0 || pubrecs != 1 {
+					t.Errorf("expected PUBREC to be resent without delivery; got %d deliveries and %d PUBREC", delivered, pubrecs)
+				}
+				if !c.pubrecSent(messageID) {
+					t.Error("stored PUBREC was replaced by the resent publish")
+				}
+			}
+		})
+	}
+}
+
+// Test_resumeKeepsInboundPubrec - Issue 791 - the stored PUBREC must survive a reconnection so that a PUBLISH resent
+// by the broker after reconnecting is not delivered again.
+func Test_resumeKeepsInboundPubrec(t *testing.T) {
+	c := NewClient(NewClientOptions()).(*client)
+	c.persist.Open()
+	defer c.persist.Close()
+
+	pr := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
+	pr.MessageID = 9
+	persistOutbound(c.persist, pr, noopSLogger)
+
+	c.resume(false, nil)
+	if !c.pubrecSent(9) {
+		t.Error("resume discarded the stored PUBREC")
+	}
+}

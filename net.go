@@ -189,6 +189,7 @@ func startIncomingComms(conn io.Reader,
 
 			var msg packets.ControlPacket
 			var ok bool
+			duplicateQoS2 := false
 			select {
 			case msg, ok = <-inboundFromStore:
 				if !ok {
@@ -211,7 +212,15 @@ func startIncomingComms(conn io.Reader,
 				}
 				msg = ibMsg.cp
 
-				c.persistInbound(msg)
+				// MQTT-4.3.3: a resent QoS 2 PUBLISH must not be delivered to the application twice. If we have
+				// already sent PUBREC for this packet identifier, then the application has seen the message, so we
+				// just resend PUBREC (as the v5 client does). Without the DUP flag this looks like a new message
+				// (e.g. a session mismatch), so it is delivered to avoid losing it.
+				if pub, isPub := msg.(*packets.PublishPacket); isPub && pub.Qos == 2 && pub.Dup && c.pubrecSent(pub.MessageID) {
+					duplicateQoS2 = true
+				} else {
+					c.persistInbound(msg)
+				}
 				c.UpdateLastReceived() // Notify keepalive logic that we recently received a packet
 			}
 
@@ -245,6 +254,13 @@ func startIncomingComms(conn io.Reader,
 				c.freeID(m.MessageID)
 			case *packets.PublishPacket:
 				logger.Debug("startIncomingComms: received publish", slog.Uint64("messageID", uint64(m.MessageID)), slog.String("component", string(NET)))
+				if duplicateQoS2 {
+					logger.Debug("startIncomingComms: duplicate QoS 2 publish, resending pubrec", slog.Uint64("messageID", uint64(m.MessageID)), slog.String("component", string(NET)))
+					pr := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
+					pr.MessageID = m.MessageID
+					output <- incomingComms{outbound: &PacketAndToken{p: pr, t: nil}}
+					continue
+				}
 				output <- incomingComms{incomingPub: m}
 			case *packets.PubackPacket:
 				logger.Debug("startIncomingComms: received puback", slog.Uint64("messageID", uint64(m.MessageID)), slog.String("component", string(NET)))
@@ -390,6 +406,7 @@ type commsFns interface {
 	getMaxIncomingPacketSize() uint32        // Return the maximum accepted MQTT Remaining Length (or 0 if none)
 	persistOutbound(m packets.ControlPacket) // add the packet to the outbound store
 	persistInbound(m packets.ControlPacket)  // add the packet to the inbound store
+	pubrecSent(id uint16) bool               // Return true if PUBREC has been sent for this inbound QoS 2 PUBLISH (and PUBREL not yet received)
 	pingRespReceived()                       // Called when a ping response is received
 }
 
@@ -480,6 +497,7 @@ func ackFunc(sendAck func(*PacketAndToken), persist Store, packet *packets.Publi
 			pr := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
 			pr.MessageID = packet.MessageID
 			logger.Debug("putting pubrec msg on obound", slog.String("component", string(NET)))
+			persistOutbound(persist, pr, logger) // May fail if store has been closed
 			sendAck(&PacketAndToken{p: pr, t: nil})
 			logger.Debug("done putting pubrec msg on obound", slog.String("component", string(NET)))
 		case 1:
