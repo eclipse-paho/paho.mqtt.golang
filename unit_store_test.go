@@ -187,10 +187,11 @@ func Test_persistOutbound_puback(t *testing.T) {
 func Test_persistOutbound_pubrec(t *testing.T) {
 	ts := &TestStore{}
 	m := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
+	m.MessageID = 44
 	persistOutbound(ts, m, noopSLogger)
 
-	if len(ts.mput) != 0 {
-		t.Fatalf("persistOutbound put message it should not have")
+	if len(ts.mput) != 1 || ts.mput[0] != 44 {
+		t.Fatalf("persistOutbound should replace the inbound publish with the pubrec")
 	}
 
 	if len(ts.mget) != 0 {

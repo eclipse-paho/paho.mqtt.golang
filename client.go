@@ -1226,6 +1226,9 @@ func (c *client) resume(subscription bool, ibound chan packets.ControlPacket) {
 					c.logger.Debug("resume exiting due to stop (ibound <- packet)", slog.String("component", string(STR)))
 					return
 				}
+			case *packets.PubrecPacket:
+				// PUBREC was sent; keep it until PUBREL arrives so a resent PUBLISH is not delivered again
+				c.logger.Debug("loaded pending pubrec", slog.String("messageID", fmt.Sprintf("%d", details.MessageID)), slog.String("component", string(STR)))
 			default:
 				c.logger.Error("invalid message type in store (discarded)",
 					slog.String("type", fmt.Sprintf("%T", packet)),
@@ -1359,6 +1362,13 @@ func (c *client) persistOutbound(m packets.ControlPacket) {
 // persistInbound adds the packet to the inbound store
 func (c *client) persistInbound(m packets.ControlPacket) {
 	persistInbound(c.persist, m, c.logger)
+}
+
+// pubrecSent returns true if PUBREC has been sent for the inbound QoS 2 PUBLISH with this id (and PUBREL has not yet
+// been received)
+func (c *client) pubrecSent(id uint16) bool {
+	_, ok := c.persist.Get(inboundKeyFromMID(id)).(*packets.PubrecPacket)
+	return ok
 }
 
 // pingRespReceived will be called by the network routines when a ping response is received

@@ -361,7 +361,7 @@ func Test_MatchAndDispatch(t *testing.T) {
 
 	stopped := make(chan bool)
 	go func() {
-		router.matchAndDispatch(msgs, true, &client{oboundP: make(chan *PacketAndToken, 100)})
+		router.matchAndDispatch(msgs, true, &client{oboundP: make(chan *PacketAndToken, 100), persist: NewMemoryStore()})
 		stopped <- true
 	}()
 	msgs <- pub
@@ -397,7 +397,7 @@ func Test_SharedSubscription_MatchAndDispatch(t *testing.T) {
 
 	stopped := make(chan bool)
 	go func() {
-		router.matchAndDispatch(msgs, true, &client{oboundP: make(chan *PacketAndToken, 100)})
+		router.matchAndDispatch(msgs, true, &client{oboundP: make(chan *PacketAndToken, 100), persist: NewMemoryStore()})
 		stopped <- true
 	}()
 
@@ -438,7 +438,7 @@ func Benchmark_MatchAndDispatch(b *testing.B) {
 	stopped := make(chan bool)
 	go func() {
 		wg.Done() // started
-		<-router.matchAndDispatch(msgs, true, &client{oboundP: make(chan *PacketAndToken, 100)})
+		<-router.matchAndDispatch(msgs, true, &client{oboundP: make(chan *PacketAndToken, 100), persist: NewMemoryStore()})
 		stopped <- true
 	}()
 
