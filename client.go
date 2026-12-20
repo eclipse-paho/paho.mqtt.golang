@@ -568,6 +568,16 @@ func (c *client) disconnect() {
 	}
 }
 
+// logCommsError logs an error reported by the comms goroutines. While a disconnection is in progress the broker
+// closing the connection (and the writes that then fail) is expected, so it is logged at debug level only.
+func (c *client) logCommsError(msg string, err error) {
+	level := slog.LevelError
+	if c.status.ConnectionStatus() == disconnecting {
+		level = slog.LevelDebug
+	}
+	c.logger.Log(context.Background(), level, msg, slog.String("error", err.Error()), slog.String("component", string(CLI)))
+}
+
 // internalConnLost cleanup when a connection is lost or an error occurs
 // Note: This function will not block
 func (c *client) internalConnLost(whyConnLost error) {
@@ -581,7 +591,7 @@ func (c *client) internalConnLost(whyConnLost error) {
 	reconnectExpected := c.options.AutoReconnect && c.status.ConnectionStatus() > connecting
 	disDone, err := c.status.ConnectionLost(reconnectExpected)
 	if err != nil {
-		if err == errConnLossWhileDisconnecting || err == errAlreadyHandlingConnectionLoss {
+		if err == errConnLossWhileDisconnecting || err == errDisconnectionInProgress || err == errAlreadyHandlingConnectionLoss {
 			return // Loss of connection is expected or already being handled
 		}
 		c.logger.Error("internalConnLost unexpected status", slog.String("error", err.Error()), slog.String("component", string(CLI)))
@@ -749,7 +759,7 @@ func (c *client) startCommsWorkers(conn net.Conn, connectionUp connCompletedFn, 
 							commsErrors = nil
 							continue
 						}
-						c.logger.Error("Connect comms goroutine - error triggered during send Pub", slog.String("error", err.Error()), slog.String("component", string(CLI)))
+						c.logCommsError("Connect comms goroutine - error triggered during send Pub", err)
 						c.internalConnLost(err) // no harm in calling this if the connection is already down (or shutdown is in progress)
 						continue
 					}
@@ -759,7 +769,7 @@ func (c *client) startCommsWorkers(conn net.Conn, connectionUp connCompletedFn, 
 					commsErrors = nil
 					continue
 				}
-				c.logger.Error("Connect comms goroutine - error triggered", err.Error(), slog.String("component", string(CLI)))
+				c.logCommsError("Connect comms goroutine - error triggered", err)
 				c.internalConnLost(err) // no harm in calling this if the connection is already down (or shutdown is in progress)
 				continue
 			}
