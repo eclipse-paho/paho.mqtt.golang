@@ -215,7 +215,7 @@ func (c *testCommsFns) persistOutbound(packets.ControlPacket) {}
 
 func (c *testCommsFns) persistInbound(packets.ControlPacket) {}
 
-func (c *testCommsFns) pubrecSent(uint16) bool { return false }
+func (c *testCommsFns) persistInboundPublish(*packets.PublishPacket) bool { return false }
 
 func (c *testCommsFns) pingRespReceived() {}
 
@@ -250,7 +250,7 @@ func Test_startIncomingComms_duplicateQoS2Publish(t *testing.T) {
 			first := newPublish(false)
 			c.persistInbound(first)
 			if tc.acked {
-				ackFunc(func(*PacketAndToken) {}, c.persist, first, noopSLogger)()
+				ackFunc(func(*PacketAndToken) {}, c.persist, &c.inboundMu, first, noopSLogger)()
 			}
 
 			var conn bytes.Buffer
@@ -315,5 +315,103 @@ func Test_resumeKeepsInboundPubrec(t *testing.T) {
 	c.resume(false, nil)
 	if !c.pubrecSent(9) {
 		t.Error("resume discarded the stored PUBREC")
+	}
+}
+
+// Test_persistInboundPublish_waitsForAck - Issue 791 - the check for a stored PUBREC and the write of a resent
+// PUBLISH must be atomic with the PUBREC write made by the application's ACK. Otherwise a retransmission checked
+// before the PUBREC is stored overwrites it, and later retransmissions are delivered again.
+func Test_persistInboundPublish_waitsForAck(t *testing.T) {
+	c := NewClient(NewClientOptions()).(*client)
+	c.persist.Open()
+	defer c.persist.Close()
+
+	first := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	first.Qos, first.MessageID, first.TopicName, first.Payload = 2, 9, "qos2/topic", []byte("payload")
+	c.persistInbound(first)
+	resent := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	resent.Qos, resent.Dup, resent.MessageID, resent.TopicName, resent.Payload = 2, true, 9, "qos2/topic", []byte("payload")
+
+	// The ACK is storing PUBREC (it holds inboundMu) when the retransmission arrives
+	c.inboundMu.Lock()
+	result := make(chan bool)
+	go func() { result <- c.persistInboundPublish(resent) }()
+	select {
+	case <-result:
+		t.Fatal("persistInboundPublish did not wait for the PUBREC write in progress")
+	case <-time.After(50 * time.Millisecond):
+	}
+	pr := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
+	pr.MessageID = 9
+	persistOutbound(c.persist, pr, noopSLogger)
+	c.inboundMu.Unlock()
+
+	if !<-result {
+		t.Error("resent PUBLISH was treated as new after PUBREC was stored")
+	}
+	if !c.pubrecSent(9) {
+		t.Error("stored PUBREC was overwritten by the resent PUBLISH")
+	}
+}
+
+// Test_ackFunc_qos2StaleAck - Issue 791 - an ACK must only record PUBREC for the PUBLISH it acknowledges. A late ACK
+// (from a duplicate delivered before the first ACK, or after the flow completed and the identifier was reused) must
+// not mark another PUBLISH as acknowledged. PUBREC is still sent in every case.
+func Test_ackFunc_qos2StaleAck(t *testing.T) {
+	newPublish := func(payload string) *packets.PublishPacket {
+		p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+		p.Qos, p.MessageID, p.TopicName, p.Payload = 2, 9, "qos2/topic", []byte(payload)
+		return p
+	}
+	acked := newPublish("first")
+
+	tests := []struct {
+		name       string
+		stored     packets.ControlPacket // inbound store entry for the identifier when the ACK runs
+		wantPubrec bool                  // PUBREC recorded in the store after the ACK
+		wantStored packets.ControlPacket // otherwise the entry that must still be stored (nil = none)
+	}{
+		{name: "publish being acknowledged", stored: acked, wantPubrec: true},
+		{name: "same publish decoded from a file store", stored: newPublish("first"), wantPubrec: true},
+		{name: "identifier reused by a newer publish", stored: newPublish("second"), wantStored: newPublish("second")},
+		{name: "flow already completed", stored: nil},
+		{name: "already acknowledged", stored: &packets.PubrecPacket{FixedHeader: packets.FixedHeader{MessageType: packets.Pubrec}, MessageID: 9}, wantPubrec: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(NewClientOptions()).(*client)
+			c.persist.Open()
+			defer c.persist.Close()
+			if tc.stored != nil {
+				c.persist.Put(inboundKeyFromMID(9), tc.stored)
+			}
+
+			sent := 0
+			ackFunc(func(pt *PacketAndToken) {
+				if _, ok := pt.p.(*packets.PubrecPacket); ok {
+					sent++
+				}
+			}, c.persist, &c.inboundMu, acked, noopSLogger)()
+
+			if sent != 1 {
+				t.Errorf("expected PUBREC to be sent once, sent %d", sent)
+			}
+			got := c.persist.Get(inboundKeyFromMID(9))
+			if tc.wantPubrec {
+				if !c.pubrecSent(9) {
+					t.Errorf("expected PUBREC to be stored, got %T", got)
+				}
+				return
+			}
+			if tc.wantStored == nil {
+				if got != nil {
+					t.Errorf("expected nothing stored, got %T", got)
+				}
+				return
+			}
+			if p, ok := got.(*packets.PublishPacket); !ok || !samePublish(p, tc.wantStored.(*packets.PublishPacket)) {
+				t.Errorf("stale ACK replaced the stored PUBLISH, got %T", got)
+			}
+		})
 	}
 }

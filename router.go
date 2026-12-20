@@ -191,7 +191,7 @@ func (r *router) matchAndDispatch(messages <-chan *packets.PublishPacket, order 
 			// DEBUG.Println(ROU, "matchAndDispatch received message")
 			sent := false
 			r.RLock()
-			m := messageFromPublish(message, ackFunc(sendAck, client.persist, message, r.logger))
+			m := messageFromPublish(message, ackFunc(sendAck, client.persist, &client.inboundMu, message, r.logger))
 			for e := r.routes.Front(); e != nil; e = e.Next() {
 				if e.Value.(*route).match(message.TopicName) {
 					if order {

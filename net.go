@@ -20,6 +20,7 @@
 package mqtt
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -216,8 +217,8 @@ func startIncomingComms(conn io.Reader,
 				// already sent PUBREC for this packet identifier, then the application has seen the message, so we
 				// just resend PUBREC (as the v5 client does). Without the DUP flag this looks like a new message
 				// (e.g. a session mismatch), so it is delivered to avoid losing it.
-				if pub, isPub := msg.(*packets.PublishPacket); isPub && pub.Qos == 2 && pub.Dup && c.pubrecSent(pub.MessageID) {
-					duplicateQoS2 = true
+				if pub, isPub := msg.(*packets.PublishPacket); isPub {
+					duplicateQoS2 = c.persistInboundPublish(pub)
 				} else {
 					c.persistInbound(msg)
 				}
@@ -398,16 +399,16 @@ func startOutgoingComms(conn net.Conn,
 
 // commsFns provide access to the client state (messageids, requesting disconnection and updating timing)
 type commsFns interface {
-	getToken(id uint16) tokenCompletor       // Retrieve the token for the specified messageid (if none then a dummy token must be returned)
-	freeID(id uint16)                        // Release the specified messageid (clearing out of any persistent store)
-	UpdateLastReceived()                     // Must be called whenever a packet is received
-	UpdateLastSent()                         // Must be called whenever a packet is successfully sent
-	getWriteTimeOut() time.Duration          // Return the writetimeout (or 0 if none)
-	getMaxIncomingPacketSize() uint32        // Return the maximum accepted MQTT Remaining Length (or 0 if none)
-	persistOutbound(m packets.ControlPacket) // add the packet to the outbound store
-	persistInbound(m packets.ControlPacket)  // add the packet to the inbound store
-	pubrecSent(id uint16) bool               // Return true if PUBREC has been sent for this inbound QoS 2 PUBLISH (and PUBREL not yet received)
-	pingRespReceived()                       // Called when a ping response is received
+	getToken(id uint16) tokenCompletor                   // Retrieve the token for the specified messageid (if none then a dummy token must be returned)
+	freeID(id uint16)                                    // Release the specified messageid (clearing out of any persistent store)
+	UpdateLastReceived()                                 // Must be called whenever a packet is received
+	UpdateLastSent()                                     // Must be called whenever a packet is successfully sent
+	getWriteTimeOut() time.Duration                      // Return the writetimeout (or 0 if none)
+	getMaxIncomingPacketSize() uint32                    // Return the maximum accepted MQTT Remaining Length (or 0 if none)
+	persistOutbound(m packets.ControlPacket)             // add the packet to the outbound store
+	persistInbound(m packets.ControlPacket)              // add the packet to the inbound store
+	persistInboundPublish(p *packets.PublishPacket) bool // add the PUBLISH to the inbound store; true (nothing stored) if it is a resent QoS 2 PUBLISH already answered with PUBREC
+	pingRespReceived()                                   // Called when a ping response is received
 }
 
 // startComms initiates goroutines that handles communications over the network connection
@@ -490,25 +491,42 @@ func startComms(conn net.Conn, // Network connection (must be active)
 // ackFunc acknowledges a packet
 // WARNING sendAck may be called at any time (even after the connection is dead). At the time of writing ACK sent after
 // connection loss will be dropped (this is not ideal)
-func ackFunc(sendAck func(*PacketAndToken), persist Store, packet *packets.PublishPacket, logger *slog.Logger) func() {
+// persistMu must be the mutex that guards inbound store updates made by the comms routines (client.inboundMu).
+func ackFunc(sendAck func(*PacketAndToken), persist Store, persistMu *sync.Mutex, packet *packets.PublishPacket, logger *slog.Logger) func() {
 	return func() {
 		switch packet.Qos {
 		case 2:
 			pr := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
 			pr.MessageID = packet.MessageID
 			logger.Debug("putting pubrec msg on obound", slog.String("component", string(NET)))
-			persistOutbound(persist, pr, logger) // May fail if store has been closed
+			// Only record PUBREC while the store still holds the PUBLISH being acknowledged. Otherwise this ACK is
+			// stale: the PUBLISH was already acknowledged (a duplicate delivered before the first ACK), or the flow
+			// has completed and the identifier may have been reused, so recording PUBREC would mark a newer PUBLISH
+			// as acknowledged before its own handler has run.
+			persistMu.Lock()
+			if stored, ok := persist.Get(inboundKeyFromMID(packet.MessageID)).(*packets.PublishPacket); ok && samePublish(stored, packet) {
+				persistOutbound(persist, pr, logger) // May fail if store has been closed
+			}
+			persistMu.Unlock()
 			sendAck(&PacketAndToken{p: pr, t: nil})
 			logger.Debug("done putting pubrec msg on obound", slog.String("component", string(NET)))
 		case 1:
 			pa := packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
 			pa.MessageID = packet.MessageID
 			logger.Debug("putting puback msg on obound", slog.String("component", string(NET)))
+			persistMu.Lock()
 			persistOutbound(persist, pa, logger) // May fail if store has been closed
+			persistMu.Unlock()
 			sendAck(&PacketAndToken{p: pa, t: nil})
 			logger.Debug("done putting puback msg on obound", slog.String("component", string(NET)))
 		case 0:
 			// do nothing, since there is no need to send an ack packet back
 		}
 	}
+}
+
+// samePublish reports whether a and b are the same PUBLISH (the stored copy may have been decoded from a file store,
+// so the pointers can differ).
+func samePublish(a, b *packets.PublishPacket) bool {
+	return a == b || (a.MessageID == b.MessageID && a.Qos == b.Qos && a.TopicName == b.TopicName && bytes.Equal(a.Payload, b.Payload))
 }

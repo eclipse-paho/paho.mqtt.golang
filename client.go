@@ -148,6 +148,8 @@ type client struct {
 	conn   net.Conn   // the network connection must only be set with connMu locked (only used when starting/stopping workers)
 	connMu sync.Mutex // mutex for the connection (again only used in two functions)
 
+	inboundMu sync.Mutex // serialises inbound store updates for QoS 1/2 flows (incoming packets vs. ACKs from handlers)
+
 	stop         chan struct{}  // Closed to request that workers stop
 	workers      sync.WaitGroup // used to wait for workers to complete (ping, keepalive, errwatch, resume)
 	commsStopped chan struct{}  // closed when the comms routines have stopped (kept running until after workers have closed to avoid deadlocks)
@@ -1356,12 +1358,32 @@ func (c *client) getMaxIncomingPacketSize() uint32 {
 
 // persistOutbound adds the packet to the outbound store
 func (c *client) persistOutbound(m packets.ControlPacket) {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
 	persistOutbound(c.persist, m, c.logger)
 }
 
 // persistInbound adds the packet to the inbound store
 func (c *client) persistInbound(m packets.ControlPacket) {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
 	persistInbound(c.persist, m, c.logger)
+}
+
+// persistInboundPublish adds an incoming PUBLISH to the inbound store, unless it is a resent QoS 2 PUBLISH (DUP set)
+// for which PUBREC has already been sent. In that case the stored PUBREC is kept and true is returned.
+// The check and the write are done under inboundMu so that a PUBREC stored by the application's ACK cannot be
+// overwritten by a retransmission that was checked before the PUBREC was stored.
+func (c *client) persistInboundPublish(p *packets.PublishPacket) (pubrecSent bool) {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	if p.Qos == 2 && p.Dup {
+		if _, ok := c.persist.Get(inboundKeyFromMID(p.MessageID)).(*packets.PubrecPacket); ok {
+			return true
+		}
+	}
+	persistInbound(c.persist, p, c.logger)
+	return false
 }
 
 // pubrecSent returns true if PUBREC has been sent for the inbound QoS 2 PUBLISH with this id (and PUBREL has not yet
