@@ -503,11 +503,22 @@ func ackFunc(sendAck func(*PacketAndToken), persist Store, persistMu *sync.Mutex
 			// stale: the PUBLISH was already acknowledged (a duplicate delivered before the first ACK), or the flow
 			// has completed and the identifier may have been reused, so recording PUBREC would mark a newer PUBLISH
 			// as acknowledged before its own handler has run.
+			// If the store holds a different PUBLISH, the identifier has been reused, so PUBREC is not sent either: the
+			// broker would take it as the acknowledgement of the newer PUBLISH.
 			persistMu.Lock()
-			if stored, ok := persist.Get(inboundKeyFromMID(packet.MessageID)).(*packets.PublishPacket); ok && samePublish(stored, packet) {
-				persistOutbound(persist, pr, logger) // May fail if store has been closed
+			reused := false
+			if stored, ok := persist.Get(inboundKeyFromMID(packet.MessageID)).(*packets.PublishPacket); ok {
+				if samePublish(stored, packet) {
+					persistOutbound(persist, pr, logger) // May fail if store has been closed
+				} else {
+					reused = true
+				}
 			}
 			persistMu.Unlock()
+			if reused {
+				logger.Debug("not sending pubrec, packet identifier reused", slog.Uint64("messageID", uint64(packet.MessageID)), slog.String("component", string(NET)))
+				return
+			}
 			sendAck(&PacketAndToken{p: pr, t: nil})
 			logger.Debug("done putting pubrec msg on obound", slog.String("component", string(NET)))
 		case 1:

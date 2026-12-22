@@ -360,7 +360,8 @@ func Test_persistInboundPublish_waitsForAck(t *testing.T) {
 
 // Test_ackFunc_qos2StaleAck - Issue 791 - an ACK must only record PUBREC for the PUBLISH it acknowledges. A late ACK
 // (from a duplicate delivered before the first ACK, or after the flow completed and the identifier was reused) must
-// not mark another PUBLISH as acknowledged. PUBREC is still sent in every case.
+// not mark another PUBLISH as acknowledged. PUBREC is not sent when the identifier has been reused by a newer PUBLISH
+// (the broker would take it as the acknowledgement of that PUBLISH); it is still sent in every other case.
 func Test_ackFunc_qos2StaleAck(t *testing.T) {
 	newPublish := func(payload string) *packets.PublishPacket {
 		p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
@@ -374,12 +375,13 @@ func Test_ackFunc_qos2StaleAck(t *testing.T) {
 		stored     packets.ControlPacket // inbound store entry for the identifier when the ACK runs
 		wantPubrec bool                  // PUBREC recorded in the store after the ACK
 		wantStored packets.ControlPacket // otherwise the entry that must still be stored (nil = none)
+		wantSent   int                   // number of PUBREC sent
 	}{
-		{name: "publish being acknowledged", stored: acked, wantPubrec: true},
-		{name: "same publish decoded from a file store", stored: newPublish("first"), wantPubrec: true},
-		{name: "identifier reused by a newer publish", stored: newPublish("second"), wantStored: newPublish("second")},
-		{name: "flow already completed", stored: nil},
-		{name: "already acknowledged", stored: &packets.PubrecPacket{FixedHeader: packets.FixedHeader{MessageType: packets.Pubrec}, MessageID: 9}, wantPubrec: true},
+		{name: "publish being acknowledged", stored: acked, wantPubrec: true, wantSent: 1},
+		{name: "same publish decoded from a file store", stored: newPublish("first"), wantPubrec: true, wantSent: 1},
+		{name: "identifier reused by a newer publish", stored: newPublish("second"), wantStored: newPublish("second"), wantSent: 0},
+		{name: "flow already completed", stored: nil, wantSent: 1},
+		{name: "already acknowledged", stored: &packets.PubrecPacket{FixedHeader: packets.FixedHeader{MessageType: packets.Pubrec}, MessageID: 9}, wantPubrec: true, wantSent: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,8 +399,8 @@ func Test_ackFunc_qos2StaleAck(t *testing.T) {
 				}
 			}, c.persist, &c.inboundMu, acked, noopSLogger)()
 
-			if sent != 1 {
-				t.Errorf("expected PUBREC to be sent once, sent %d", sent)
+			if sent != tc.wantSent {
+				t.Errorf("expected PUBREC to be sent %d times, sent %d", tc.wantSent, sent)
 			}
 			got := c.persist.Get(inboundKeyFromMID(9))
 			if tc.wantPubrec {
