@@ -318,6 +318,7 @@ func (c *client) Connect() Token {
 			}
 			return
 		}
+		c.discardInboundState(t.sessionPresent)
 		inboundFromStore := make(chan packets.ControlPacket)           // there may be some inbound comms packets in the store that are awaiting processing
 		if c.startCommsWorkers(conn, connectionUp, inboundFromStore) { // note that this takes care of updating the status (to connected or disconnected)
 			// Take care of any messages in the store
@@ -355,12 +356,13 @@ func (c *client) reconnect(connectionUp connCompletedFn) {
 	}
 
 	var attemptCount int
+	var sessionPresent bool
 	for {
 		if nil != c.options.OnReconnecting {
 			c.options.OnReconnecting(c, &c.options)
 		}
 		var err error
-		conn, _, _, err = c.attemptConnection(true, attemptCount)
+		conn, _, sessionPresent, err = c.attemptConnection(true, attemptCount)
 		if err == nil {
 			break
 		}
@@ -377,6 +379,7 @@ func (c *client) reconnect(connectionUp connCompletedFn) {
 		}
 	}
 
+	c.discardInboundState(sessionPresent)
 	inboundFromStore := make(chan packets.ControlPacket)           // there may be some inbound comms packets in the store that are awaiting processing
 	if c.startCommsWorkers(conn, connectionUp, inboundFromStore) { // note that this takes care of updating the status (to connected or disconnected)
 		c.resume(c.options.ResumeSubs, inboundFromStore)
@@ -1231,6 +1234,9 @@ func (c *client) resume(subscription bool, ibound chan packets.ControlPacket) {
 			case *packets.PubrecPacket:
 				// PUBREC was sent; keep it until PUBREL arrives so a resent PUBLISH is not delivered again
 				c.logger.Debug("loaded pending pubrec", slog.String("messageID", fmt.Sprintf("%d", details.MessageID)), slog.String("component", string(STR)))
+			case *packets.PublishPacket:
+				// Stored PUBLISH packets were removed by discardInboundState before this connection started, so this one
+				// was received on this connection. Its ACK needs it to record PUBREC, so leave it in place.
 			default:
 				c.logger.Error("invalid message type in store (discarded)",
 					slog.String("type", fmt.Sprintf("%T", packet)),
@@ -1354,6 +1360,33 @@ func (c *client) getWriteTimeOut() time.Duration {
 // getMaxIncomingPacketSize returns the maximum accepted MQTT Remaining Length or 0 if none.
 func (c *client) getMaxIncomingPacketSize() uint32 {
 	return c.options.MaxIncomingPacketSize
+}
+
+// discardInboundState removes inbound store entries that must not be carried into a new connection. It must be called
+// before the comms workers start, so that nothing received on the new connection can be removed.
+//
+// Stored inbound PUBLISH packets are always removed (if the session is present the broker will resend them). If the
+// broker has no session for us, it has forgotten every inbound flow and may reuse their packet identifiers, so stored
+// PUBREC and PUBREL entries are removed too. Otherwise a new PUBLISH that reuses an identifier, and is resent with DUP
+// set, would be acknowledged without being delivered. Outbound entries are not changed.
+func (c *client) discardInboundState(sessionPresent bool) {
+	keepFlows := sessionPresent && !c.options.CleanSession
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	for _, key := range c.persist.All() {
+		if !isKeyInbound(key) {
+			continue
+		}
+		switch c.persist.Get(key).(type) {
+		case nil:
+			continue
+		case *packets.PubrecPacket, *packets.PubrelPacket:
+			if keepFlows {
+				continue
+			}
+		}
+		c.persist.Del(key)
+	}
 }
 
 // persistOutbound adds the packet to the outbound store

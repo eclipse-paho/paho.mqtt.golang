@@ -16,8 +16,12 @@ package mqtt
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -413,5 +417,182 @@ func Test_ackFunc_qos2StaleAck(t *testing.T) {
 				t.Errorf("stale ACK replaced the stored PUBLISH, got %T", got)
 			}
 		})
+	}
+}
+
+// Test_discardInboundState - Issue 791 - before a new connection starts, stored inbound PUBLISH packets are removed.
+// Stored PUBREC/PUBREL entries are kept only if the broker still has the session. Outbound entries are never removed.
+func Test_discardInboundState(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cleanSession   bool
+		sessionPresent bool
+		wantFlows      bool // inbound PUBREC/PUBREL kept
+	}{
+		{name: "session present", sessionPresent: true, wantFlows: true},
+		{name: "no session", sessionPresent: false, wantFlows: false},
+		{name: "clean session", cleanSession: true, sessionPresent: true, wantFlows: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(NewClientOptions().SetClientID("test").SetCleanSession(tc.cleanSession)).(*client)
+			c.persist.Open()
+			defer c.persist.Close()
+
+			pub := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+			pub.Qos, pub.MessageID, pub.TopicName = 2, 1, "qos2/topic"
+			c.persist.Put(inboundKeyFromMID(1), pub)
+			pubrec := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
+			pubrec.MessageID = 2
+			c.persist.Put(inboundKeyFromMID(2), pubrec)
+			pubrel := packets.NewControlPacket(packets.Pubrel).(*packets.PubrelPacket)
+			pubrel.MessageID = 3
+			c.persist.Put(inboundKeyFromMID(3), pubrel)
+			outPub := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+			outPub.Qos, outPub.MessageID, outPub.TopicName = 1, 1, "out/topic"
+			c.persist.Put(outboundKeyFromMID(1), outPub)
+			outPubrel := packets.NewControlPacket(packets.Pubrel).(*packets.PubrelPacket)
+			outPubrel.MessageID = 2
+			c.persist.Put(outboundKeyFromMID(2), outPubrel)
+
+			c.discardInboundState(tc.sessionPresent)
+
+			if c.persist.Get(inboundKeyFromMID(1)) != nil {
+				t.Error("stored inbound PUBLISH was kept")
+			}
+			for _, id := range []uint16{2, 3} {
+				if kept := c.persist.Get(inboundKeyFromMID(id)) != nil; kept != tc.wantFlows {
+					t.Errorf("inbound entry %d: kept = %t, want %t", id, kept, tc.wantFlows)
+				}
+			}
+			for _, id := range []uint16{1, 2} {
+				if c.persist.Get(outboundKeyFromMID(id)) == nil {
+					t.Errorf("outbound entry %d was removed", id)
+				}
+			}
+		})
+	}
+}
+
+// Test_resumeKeepsNewInboundPublish - Issue 791 - resume runs after the comms workers have started, so a PUBLISH
+// received on the new connection can already be in the store. resume must not remove it, otherwise its ACK finds
+// nothing, PUBREC is not recorded, and the broker's retransmission is delivered again.
+func Test_resumeKeepsNewInboundPublish(t *testing.T) {
+	c := NewClient(NewClientOptions()).(*client)
+	c.persist.Open()
+	defer c.persist.Close()
+
+	pub := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+	pub.Qos, pub.MessageID, pub.TopicName, pub.Payload = 2, 9, "qos2/topic", []byte("payload")
+	c.persistInboundPublish(pub) // received on the new connection before resume reads the store
+
+	c.resume(false, nil)
+	ackFunc(func(*PacketAndToken) {}, c.persist, &c.inboundMu, pub, noopSLogger)()
+
+	if !c.pubrecSent(9) {
+		t.Errorf("PUBREC not recorded after resume, store holds %T", c.persist.Get(inboundKeyFromMID(9)))
+	}
+}
+
+// Test_reconnectWithoutSessionDeliversReusedID - Issue 791 - a PUBREC stored during an earlier session must not stop
+// delivery of a PUBLISH that reuses its identifier after the broker has started a new session.
+//
+// Connection 1: the client receives QoS 2 PUBLISH 9 and sends PUBREC; the connection drops before PUBREL.
+// Connection 2: the broker has no session (SessionPresent=false); it reuses identifier 9 for a new PUBLISH, but the
+// connection drops before that PUBLISH reaches the client.
+// Connection 3: the session is present and the broker resends the new PUBLISH 9 with DUP set. It must be delivered.
+func Test_reconnectWithoutSessionDeliversReusedID(t *testing.T) {
+	const timeout = 5 * time.Second
+	received := make(chan string, 10)
+	brokerErr := make(chan error, 3)
+	done := make(chan struct{})
+	defer close(done)
+
+	newPublish := func(payload string, dup bool) *packets.PublishPacket {
+		p := packets.NewControlPacket(packets.Publish).(*packets.PublishPacket)
+		p.Qos, p.Dup, p.MessageID, p.TopicName, p.Payload = 2, dup, 9, "qos2/topic", []byte(payload)
+		return p
+	}
+	// broker runs one connection: CONNACK, then optionally a PUBLISH, waiting for its PUBREC.
+	broker := func(conn net.Conn, sessionPresent bool, pub *packets.PublishPacket, keepOpen bool) error {
+		defer conn.Close()
+		if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+		if p, err := packets.ReadPacket(conn); err != nil {
+			return err
+		} else if _, ok := p.(*packets.ConnectPacket); !ok {
+			return fmt.Errorf("expected CONNECT, got %v", p)
+		}
+		connack := packets.NewControlPacket(packets.Connack).(*packets.ConnackPacket)
+		connack.SessionPresent = sessionPresent
+		if err := connack.Write(conn); err != nil {
+			return err
+		}
+		if pub == nil {
+			return nil
+		}
+		if err := pub.Write(conn); err != nil {
+			return err
+		}
+		for {
+			p, err := packets.ReadPacket(conn)
+			if err != nil {
+				return err
+			}
+			if pr, ok := p.(*packets.PubrecPacket); ok && pr.MessageID == 9 {
+				break
+			}
+		}
+		if keepOpen {
+			<-done
+		}
+		return nil
+	}
+
+	var attempt int
+	var mu sync.Mutex
+	opts := NewClientOptions().AddBroker("tcp://unused:1883").SetClientID("test").SetCleanSession(false).
+		SetAutoReconnect(true).SetKeepAlive(0).SetConnectTimeout(timeout).
+		SetDefaultPublishHandler(func(_ Client, m Message) { received <- string(m.Payload()) })
+	opts.SetCustomOpenConnectionFn(func(_ *url.URL, _ ClientOptions) (net.Conn, error) {
+		mu.Lock()
+		n := attempt
+		attempt++
+		mu.Unlock()
+		clientConn, brokerConn := net.Pipe()
+		go func() {
+			switch n {
+			case 0:
+				brokerErr <- broker(brokerConn, false, newPublish("old", false), false)
+			case 1:
+				brokerErr <- broker(brokerConn, false, nil, false)
+			case 2:
+				brokerErr <- broker(brokerConn, true, newPublish("new", true), true)
+			default:
+				brokerConn.Close()
+			}
+		}()
+		return clientConn, nil
+	})
+	c := NewClient(opts).(*client)
+	defer c.Disconnect(0)
+	if token := c.Connect(); !token.WaitTimeout(timeout) || token.Error() != nil {
+		t.Fatalf("connect failed: %v", token.Error())
+	}
+
+	for _, want := range []string{"old", "new"} {
+		select {
+		case got := <-received:
+			if got != want {
+				t.Fatalf("expected %q to be delivered, got %q", want, got)
+			}
+		case <-time.After(timeout):
+			t.Fatalf("%q was not delivered", want)
+		}
+	}
+	for i := 0; i < 2; i++ { // connections 1 and 2 have completed
+		if err := <-brokerErr; err != nil {
+			t.Fatalf("broker: %v", err)
+		}
 	}
 }
