@@ -235,3 +235,41 @@ func Test_client_subackReturnCodes(t *testing.T) {
 		}
 	}
 }
+
+// Regression test for https://github.com/eclipse-paho/paho.mqtt.golang/issues/816.
+// While a client-initiated disconnect is in progress the connection closing under the
+// comms goroutines is expected, so none of it may be logged at error level.
+func Test_cleanDisconnectLogsNoErrors(t *testing.T) {
+	logBuf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c := NewClient(NewClientOptions().SetLogger(logger)).(*client)
+	c.status.forceConnectionStatus(disconnecting)
+
+	c.internalConnLost(errors.New("simulated connection loss"))
+	c.logCommsError("Connect comms goroutine - error triggered", io.EOF)
+	logWriteError(logger, "outgoing oboundp reporting error", fmt.Errorf("write tcp: %w", net.ErrClosed))
+
+	got := logBuf.String()
+	if strings.Contains(got, "level=ERROR") {
+		t.Fatalf("error level record logged during a clean disconnect:\n%s", got)
+	}
+	if !strings.Contains(got, "error=EOF") {
+		t.Fatalf("comms error not logged with an error attribute:\n%s", got)
+	}
+}
+
+// Errors outside a disconnect and writes that fail for another reason are still errors.
+func Test_commsErrorsStillLoggedAtError(t *testing.T) {
+	logBuf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c := NewClient(NewClientOptions().SetLogger(logger)).(*client)
+	c.status.forceConnectionStatus(connected)
+
+	c.logCommsError("Connect comms goroutine - error triggered", io.EOF)
+	logWriteError(logger, "outgoing oboundp reporting error", errors.New("broken pipe"))
+
+	got := logBuf.String()
+	if n := strings.Count(got, "level=ERROR"); n != 2 {
+		t.Fatalf("want 2 error records, got %d:\n%s", n, got)
+	}
+}
