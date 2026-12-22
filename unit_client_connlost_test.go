@@ -273,3 +273,70 @@ func Test_commsErrorsStillLoggedAtError(t *testing.T) {
 		t.Fatalf("want 2 error records, got %d:\n%s", n, got)
 	}
 }
+
+// Follow-up to #816: the PUBREL and PUBCOMP that answer incoming QoS 2 packets are written by the
+// oboundFromIncoming branch of the outgoing worker, which must also treat a closed connection as expected.
+func Test_outgoingFromIncomingClosedConnLogsNoError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if sc, aerr := ln.Accept(); aerr == nil {
+			accepted <- sc
+		}
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer (<-accepted).Close()
+	_ = conn.Close() // closed under the worker, as happens during a clean Disconnect
+
+	logBuf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	oboundp := make(chan *PacketAndToken)
+	obound := make(chan *PacketAndToken)
+	fromIncoming := make(chan *PacketAndToken, 1)
+	errChan := startOutgoingComms(conn, &testCommsFns{}, oboundp, obound, fromIncoming, logger)
+
+	fromIncoming <- &PacketAndToken{p: packets.NewControlPacket(packets.Pubrel), t: newToken(packets.Pubrel)}
+	select {
+	case <-errChan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no error reported for the write to a closed connection")
+	}
+	close(oboundp)
+	close(obound)
+	close(fromIncoming)
+	for range errChan {
+	}
+
+	got := logBuf.String()
+	if !strings.Contains(got, "oboundFromIncoming reporting error") {
+		t.Fatalf("write error was not logged:\n%s", got)
+	}
+	if strings.Contains(got, "level=ERROR") {
+		t.Fatalf("closed connection logged at error level:\n%s", got)
+	}
+}
+
+// Only the connection closing is expected during a disconnect; a protocol error is still an error.
+func Test_logCommsErrorKeepsProtocolErrorsAtError(t *testing.T) {
+	logBuf := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c := NewClient(NewClientOptions().SetLogger(logger)).(*client)
+	c.status.forceConnectionStatus(disconnecting)
+
+	c.logCommsError("closed", fmt.Errorf("read: %w", net.ErrClosed))
+	c.logCommsError("eof", io.EOF)
+	if strings.Contains(logBuf.String(), "level=ERROR") {
+		t.Fatalf("connection closure logged at error level:\n%s", logBuf.String())
+	}
+	c.logCommsError("too large", fmt.Errorf("%w: remaining length 99 exceeds limit 10", packets.ErrPacketTooLarge))
+	if n := strings.Count(logBuf.String(), "level=ERROR"); n != 1 {
+		t.Fatalf("want the packet size error at error level, got %d error records:\n%s", n, logBuf.String())
+	}
+}
