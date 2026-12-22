@@ -20,12 +20,14 @@ package mqtt
 
 import (
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"os"
 	"path"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/eclipse/paho.mqtt.golang/packets"
 )
@@ -38,6 +40,12 @@ const (
 	// to confirm the store directory is usable. The leading dot and reserved name avoid any
 	// clash with real message files (whose keys have the form "i.<id>"/"o.<id>").
 	writeTestFile = ".paho-write-test" + tmpExt
+
+	// sequenceIndexName is the file that records the write order of the messages. Messages keep
+	// their canonical "<key>.msg" names, so a store written by this version can still be read by
+	// older releases (which take the filename stem as the key). The index is auxiliary: a missing
+	// or unreadable index only loses the strict ordering, never a message.
+	sequenceIndexName = ".paho-sequence"
 )
 
 // FileStore implements the store interface using the filesystem to provide
@@ -50,6 +58,24 @@ type FileStore struct {
 	directory string
 	opened    bool
 	logger    *slog.Logger
+
+	// sequences maps a message key to its write order. It is loaded by Open() and updated by
+	// Put/Del/Reset while the store's write lock is held. Keys without an entry (files written by
+	// an older release or by another process) fall back to the file modification time.
+	sequences map[string]uint64
+	// lastSequence is the highest sequence recorded in the index. The next write uses
+	// lastSequence+1, so a store reopened after a restart keeps writing in order.
+	lastSequence uint64
+}
+
+// storedFile describes one persisted message file.
+type storedFile struct {
+	key      string
+	name     string
+	sequence uint64
+	// modified is only set for messages without a sequence, where it provides a best-effort
+	// order for files written before the sequence index existed.
+	modified time.Time
 }
 
 // NewFileStore will create a new FileStore which stores its messages in the
@@ -59,6 +85,7 @@ func NewFileStore(directory string) *FileStore {
 		directory: directory,
 		opened:    false,
 		logger:    noopSLogger,
+		sequences: make(map[string]uint64),
 	}
 	return store
 }
@@ -73,6 +100,7 @@ func NewFileStoreEx(directory string, logger *slog.Logger) *FileStore {
 		directory: directory,
 		opened:    false,
 		logger:    logger,
+		sequences: make(map[string]uint64),
 	}
 	return store
 }
@@ -103,6 +131,10 @@ func (store *FileStore) Open() {
 	// unusable. See https://github.com/eclipse-paho/paho.mqtt.golang/issues/720.
 	verifyReadWrite(store.directory)
 
+	// Load the write order recorded by earlier runs so All() does not depend on timestamps and the
+	// next write continues after the highest sequence instead of reusing one.
+	store.sequences, store.lastSequence = readSequenceIndex(store.directory, store.logger)
+
 	store.opened = true
 	store.logger.Debug("store is opened", slog.String("directory", store.directory), slog.String("component", string(STR)))
 }
@@ -124,38 +156,31 @@ func (store *FileStore) Put(key string, m packets.ControlPacket) {
 		store.logger.Error("Trying to use file store, but not open", slog.String("component", string(STR)))
 		return
 	}
-	full := fullpath(store.directory, key)
-	write(store.directory, key, m)
-	if !exists(full) {
-		store.logger.Error("file not created", slog.String("path", full), slog.String("component", string(STR)))
-	}
+	name := store.write(key, m)
+	store.logger.Debug("message stored", slog.String("key", key), slog.String("file", name), slog.String("component", string(STR)))
 }
 
 // Get will retrieve a message from the store, the one associated with
 // the provided key value.
 func (store *FileStore) Get(key string) packets.ControlPacket {
-	store.RLock()
-	defer store.RUnlock()
+	store.Lock()
+	defer store.Unlock()
 	if !store.opened {
 		store.logger.Error("trying to use file store, but not open", slog.String("component", string(STR)))
 		return nil
 	}
 	filepath := fullpath(store.directory, key)
-	if !exists(filepath) {
-		return nil
-	}
 	mfile, oerr := os.Open(filepath)
 	if oerr != nil {
+		if os.IsNotExist(oerr) {
+			return nil
+		}
 		// The file exists but cannot be opened (for example a permissions problem after the file
 		// was written by a different user). Open() verifies the directory is usable at startup, so
 		// treat this as a problem with this individual file: archive it out of the way and carry on
 		// rather than panicking and bringing down a (potentially long-running, unattended) client.
 		// See https://github.com/eclipse-paho/paho.mqtt.golang/issues/720.
-		newpath := corruptpath(store.directory, key)
-		store.logger.Error("failed to open stored message; archiving and skipping", slog.String("error", oerr.Error()), slog.String("archived at", newpath), slog.String("component", string(STR)))
-		if archiveErr := os.Rename(filepath, newpath); archiveErr != nil {
-			store.logger.Error("failed to archive unreadable file", slog.String("error", archiveErr.Error()), slog.String("component", string(STR)))
-		}
+		store.archive(key, filepath, oerr)
 		return nil
 	}
 	msg, rerr := packets.ReadPacket(mfile)
@@ -163,11 +188,7 @@ func (store *FileStore) Get(key string) packets.ControlPacket {
 
 	// Message was unreadable, return nil
 	if rerr != nil {
-		newpath := corruptpath(store.directory, key)
-		store.logger.Info("corrupted file detected", slog.String("error", rerr.Error()), slog.String("archived at", newpath), slog.String("component", string(STR)))
-		if err := os.Rename(filepath, newpath); err != nil {
-			store.logger.Error("failed to archive corrupted file", slog.String("error", err.Error()), slog.String("component", string(STR)))
-		}
+		store.archive(key, filepath, rerr)
 		return nil
 	}
 	return msg
@@ -194,39 +215,61 @@ func (store *FileStore) Reset() {
 	store.Lock()
 	defer store.Unlock()
 	store.logger.Info("FileStore Reset", slog.String("component", string(STR)))
-	for _, key := range store.all() {
-		store.del(key)
+	messages := scanStore(store.directory, store.sequences, store.logger)
+	for _, message := range messages {
+		filepath := path.Join(store.directory, message.name)
+		if rerr := os.Remove(filepath); rerr != nil && !os.IsNotExist(rerr) {
+			chkerr(rerr)
+		}
+	}
+	store.sequences = make(map[string]uint64)
+	store.lastSequence = 0
+	if rerr := os.Remove(path.Join(store.directory, sequenceIndexName)); rerr != nil && !os.IsNotExist(rerr) {
+		chkerr(rerr)
+	}
+}
+
+// archive moves a message file that cannot be read out of the way and forgets it. The index entry
+// is only dropped when the move succeeds: if the file stays where it is, Get/Del must still be
+// able to find it so a later Del (or a fixed filesystem) can remove it.
+// lockless: callers hold the write lock.
+func (store *FileStore) archive(key, filepath string, cause error) {
+	newpath := filepath + corruptExt
+	store.logger.Error("stored message is unreadable; archiving and skipping",
+		slog.String("error", cause.Error()), slog.String("archived at", newpath), slog.String("component", string(STR)))
+	if err := os.Rename(filepath, newpath); err != nil {
+		store.logger.Error("failed to archive unreadable file", slog.String("error", err.Error()), slog.String("component", string(STR)))
+		return
+	}
+	if _, ok := store.sequences[key]; ok {
+		delete(store.sequences, key)
+		if err := store.writeSequenceIndex(); err != nil {
+			store.logger.Warn("failed to update the sequence index",
+				slog.String("error", err.Error()), slog.String("component", string(STR)))
+		}
 	}
 }
 
 // lockless
 func (store *FileStore) all() []string {
-	var err error
-	var keys []string
-
 	if !store.opened {
 		store.logger.Error("trying to use file store, but not open", slog.String("component", string(STR)))
 		return nil
 	}
 
-	entries, err := os.ReadDir(store.directory)
-	chkerr(err)
-	files := make(fileInfos, 0, len(entries))
-	for _, entry := range entries {
-		info, err := entry.Info()
-		chkerr(err)
-		files = append(files, info)
+	// Re-read the directory so files created or removed by another process after Open are
+	// reflected. Messages keep their canonical names, so Get can read them without an index.
+	messages := scanStore(store.directory, store.sequences, store.logger)
+	ordered := make([]storedFile, 0, len(messages))
+	for _, msg := range messages {
+		ordered = append(ordered, msg)
 	}
-	sort.Sort(files)
-	for _, f := range files {
-		store.logger.Debug("file in All()", slog.String("name", f.Name()), slog.String("component", string(STR)))
-		name := f.Name()
-		if len(name) < len(msgExt) || name[len(name)-len(msgExt):] != msgExt {
-			store.logger.Debug("skipping file, doesn't have right extension", slog.String("name", name), slog.String("component", string(STR)))
-			continue
-		}
-		key := name[0 : len(name)-4] // remove file extension
-		keys = append(keys, key)
+	sort.Slice(ordered, func(i, j int) bool { return lessStored(ordered[i], ordered[j]) })
+
+	keys := make([]string, len(ordered))
+	for i := range ordered {
+		keys[i] = ordered[i].key
+		store.logger.Debug("file in All()", slog.String("name", ordered[i].name), slog.String("component", string(STR)))
 	}
 	return keys
 }
@@ -237,20 +280,170 @@ func (store *FileStore) del(key string) {
 		store.logger.Error("trying to use file store, but not open", slog.String("component", string(STR)))
 		return
 	}
-	store.logger.Debug("store del filepath", slog.String("directory", store.directory), slog.String("component", string(STR)))
-	store.logger.Debug("store delete key", slog.String("key", key), slog.String("component", string(STR)))
 	filepath := fullpath(store.directory, key)
-	store.logger.Debug("path of deletion", slog.String("filepath", filepath), slog.String("component", string(STR)))
 	if !exists(filepath) {
 		store.logger.Info("store could not delete key", slog.String("key", key), slog.String("component", string(STR)))
 		return
 	}
+	store.logger.Debug("store delete key", slog.String("key", key), slog.String("filepath", filepath), slog.String("component", string(STR)))
 	rerr := os.Remove(filepath)
-	chkerr(rerr)
-	store.logger.Debug("del msg", slog.String("key", key), slog.String("component", string(STR)))
-	if exists(filepath) {
-		store.logger.Error("file not deleted", slog.String("filepath", filepath), slog.String("component", string(STR)))
+	if rerr != nil && !os.IsNotExist(rerr) {
+		chkerr(rerr)
 	}
+	if _, ok := store.sequences[key]; ok {
+		delete(store.sequences, key)
+		chkerr(store.writeSequenceIndex())
+	}
+	store.logger.Debug("del msg", slog.String("key", key), slog.String("component", string(STR)))
+}
+
+// write persists m under the key's canonical name and records its write order. The new file is
+// written under a temporary name and renamed over the old one, so a crash never leaves a
+// half-written message under its final name and readers never observe two files for one key.
+// lockless: Put holds the store's write lock.
+func (store *FileStore) write(key string, m packets.ControlPacket) string {
+	sequence := store.nextSequence()
+	name := key + msgExt
+	temppath := tmppath(store.directory, "."+name)
+	f, err := os.Create(temppath)
+	chkerr(err)
+	werr := m.Write(f)
+	if werr != nil {
+		_ = f.Close()
+		_ = os.Remove(temppath)
+		chkerr(werr)
+	}
+	chkerr(f.Close())
+	if rerr := os.Rename(temppath, path.Join(store.directory, name)); rerr != nil {
+		_ = os.Remove(temppath)
+		chkerr(rerr)
+	}
+
+	store.sequences[key] = sequence
+	chkerr(store.writeSequenceIndex())
+	return name
+}
+
+// nextSequence reserves the next sequence number. Gaps are harmless if the following write fails.
+func (store *FileStore) nextSequence() uint64 {
+	store.lastSequence++
+	return store.lastSequence
+}
+
+// writeSequenceIndex replaces the index atomically so a crash leaves either the previous or the
+// new order, never a partially written one.
+// lockless: callers hold the write lock.
+func (store *FileStore) writeSequenceIndex() error {
+	keys := make([]string, 0, len(store.sequences))
+	for key := range store.sequences {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var content strings.Builder
+	for _, key := range keys {
+		fmt.Fprintf(&content, "%d %s\n", store.sequences[key], key)
+	}
+
+	temppath := path.Join(store.directory, sequenceIndexName+tmpExt)
+	if err := os.WriteFile(temppath, []byte(content.String()), 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(temppath, path.Join(store.directory, sequenceIndexName)); err != nil {
+		_ = os.Remove(temppath)
+		return err
+	}
+	return nil
+}
+
+// readSequenceIndex loads the recorded write order. Entries whose message file no longer exists
+// are dropped. A missing or unreadable index is not an error: ordering falls back to modification
+// time for those messages.
+func readSequenceIndex(directory string, logger *slog.Logger) (map[string]uint64, uint64) {
+	sequences := make(map[string]uint64)
+	data, err := os.ReadFile(path.Join(directory, sequenceIndexName))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logger.Warn("could not read the sequence index",
+				slog.String("error", err.Error()), slog.String("component", string(STR)))
+		}
+		return sequences, 0
+	}
+
+	var lastSequence uint64
+	for _, line := range strings.Split(string(data), "\n") {
+		sequenceText, key, found := strings.Cut(strings.TrimSpace(line), " ")
+		if !found || key == "" {
+			continue
+		}
+		sequence, err := strconv.ParseUint(sequenceText, 10, 64)
+		if err != nil || sequence == 0 {
+			continue
+		}
+		if !exists(fullpath(directory, key)) {
+			continue
+		}
+		sequences[key] = sequence
+		if sequence > lastSequence {
+			lastSequence = sequence
+		}
+	}
+	return sequences, lastSequence
+}
+
+// scanStore indexes the messages in directory by key. Files without a recorded sequence (written
+// by an older release or by another process) keep their modification time for best-effort
+// ordering. Quarantined (".CORRUPT") files are not returned as live messages.
+func scanStore(directory string, sequences map[string]uint64, logger *slog.Logger) map[string]storedFile {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		chkerr(err)
+		return nil
+	}
+	messages := make(map[string]storedFile, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, msgExt) {
+			continue
+		}
+		key := strings.TrimSuffix(name, msgExt)
+		if key == "" {
+			continue
+		}
+		msg := storedFile{key: key, name: name, sequence: sequences[key]}
+		if msg.sequence == 0 {
+			info, err := entry.Info()
+			if err != nil {
+				logger.Warn("could not read stored message metadata",
+					slog.String("name", name), slog.String("error", err.Error()), slog.String("component", string(STR)))
+				continue
+			}
+			msg.modified = info.ModTime()
+		}
+		messages[key] = msg
+	}
+	return messages
+}
+
+// lessStored orders messages by sequence; files without one sort first, by modification time.
+// Filenames break the remaining ties so the order is deterministic.
+func lessStored(a, b storedFile) bool {
+	if a.sequence != b.sequence {
+		if a.sequence == 0 {
+			return true
+		}
+		if b.sequence == 0 {
+			return false
+		}
+		return a.sequence < b.sequence
+	}
+	if a.sequence == 0 && !a.modified.Equal(b.modified) {
+		return a.modified.Before(b.modified)
+	}
+	return a.name < b.name
 }
 
 func fullpath(store string, key string) string {
@@ -261,28 +454,6 @@ func fullpath(store string, key string) string {
 func tmppath(store string, key string) string {
 	p := path.Join(store, key+tmpExt)
 	return p
-}
-
-func corruptpath(store string, key string) string {
-	p := path.Join(store, key+corruptExt)
-	return p
-}
-
-// create file called "X.[messageid].tmp" located in the store
-// the contents of the file is the bytes of the message, then
-// rename it to "X.[messageid].msg", overwriting any existing
-// message with the same id
-// X will be 'i' for inbound messages, and O for outbound messages
-func write(store, key string, m packets.ControlPacket) {
-	temppath := tmppath(store, key)
-	f, err := os.Create(temppath)
-	chkerr(err)
-	werr := m.Write(f)
-	chkerr(werr)
-	cerr := f.Close()
-	chkerr(cerr)
-	rerr := os.Rename(temppath, fullpath(store, key))
-	chkerr(rerr)
 }
 
 // verifyReadWrite confirms that the store directory is usable by writing, reading back and then
@@ -312,18 +483,4 @@ func exists(file string) bool {
 		chkerr(err)
 	}
 	return true
-}
-
-type fileInfos []fs.FileInfo
-
-func (f fileInfos) Len() int {
-	return len(f)
-}
-
-func (f fileInfos) Swap(i, j int) {
-	f[i], f[j] = f[j], f[i]
-}
-
-func (f fileInfos) Less(i, j int) bool {
-	return f[i].ModTime().Before(f[j].ModTime())
 }
