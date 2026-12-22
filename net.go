@@ -20,6 +20,7 @@
 package mqtt
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -271,6 +272,16 @@ func startIncomingComms(conn io.Reader,
 	return output
 }
 
+// logWriteError logs a failed write. Writing to a connection that was closed elsewhere (for example while the
+// client disconnects) is expected, so it is logged at debug level only.
+func logWriteError(logger *slog.Logger, msg string, err error) {
+	level := slog.LevelError
+	if errors.Is(err, net.ErrClosed) {
+		level = slog.LevelDebug
+	}
+	logger.Log(context.Background(), level, msg, slog.String("error", err.Error()), slog.String("component", string(NET)))
+}
+
 // startOutgoingComms initiates a go routine to transmit outgoing packets.
 // Pass in an open network connection and channels for outbound messages (including those triggered
 // directly from incoming comms).
@@ -316,7 +327,7 @@ func startOutgoingComms(conn net.Conn,
 				}
 
 				if err := msg.Write(conn); err != nil {
-					logger.Error("outgoing obound reporting error", slog.String("error", err.Error()), slog.String("component", string(NET)))
+					logWriteError(logger, "outgoing obound reporting error", err)
 					pub.t.setError(err)
 					// report error if it's not due to the connection being closed elsewhere
 					if !errors.Is(err, net.ErrClosed) {
@@ -344,7 +355,7 @@ func startOutgoingComms(conn net.Conn,
 				}
 				logger.Debug("obound priority msg to write", slog.String("type", reflect.TypeOf(msg.p).String()), slog.Uint64("messageID", uint64(msg.p.Details().MessageID)), slog.String("component", string(NET)))
 				if err := msg.p.Write(conn); err != nil {
-					logger.Error("outgoing oboundp reporting error", slog.String("error", err.Error()), slog.String("component", string(NET)))
+					logWriteError(logger, "outgoing oboundp reporting error", err)
 					if msg.t != nil {
 						msg.t.setError(err)
 					}
