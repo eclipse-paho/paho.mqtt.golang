@@ -39,6 +39,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/eclipse/paho.mqtt.golang/packets"
+	"github.com/gorilla/websocket"
 )
 
 const maxDuration = 1<<63 - 1
@@ -573,8 +574,20 @@ func (c *client) disconnect() {
 // isConnClosedError reports whether err is what the comms goroutines see when the connection is closed under them
 // (the broker closing it after a DISCONNECT, or us closing it), as opposed to a protocol or validation error.
 func isConnClosedError(err error) bool {
+	if errors.Is(err, packets.ErrMalformedPacket) {
+		return false // may wrap io.EOF or io.ErrUnexpectedEOF, but the packet was received in full
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		switch closeErr.Code {
+		case websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived,
+			websocket.CloseAbnormalClosure: // CloseAbnormalClosure: closed without a close frame
+			return true
+		}
+		return false
+	}
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
-		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+		errors.Is(err, websocket.ErrCloseSent) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // logCommsError logs an error reported by the comms goroutines. While a disconnection is in progress the broker

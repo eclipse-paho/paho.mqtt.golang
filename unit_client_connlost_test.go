@@ -25,6 +25,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 	"time"
 
 	"github.com/eclipse/paho.mqtt.golang/packets"
+	"github.com/gorilla/websocket"
 )
 
 // syncBuffer is a goroutine-safe buffer. internalConnLost performs its work (and
@@ -339,4 +342,98 @@ func Test_logCommsErrorKeepsProtocolErrorsAtError(t *testing.T) {
 	if n := strings.Count(logBuf.String(), "level=ERROR"); n != 1 {
 		t.Fatalf("want the packet size error at error level, got %d error records:\n%s", n, logBuf.String())
 	}
+}
+
+// The comms goroutines report the error returned by ReadPacket, so use real ones: a malformed packet that was received
+// in full is a protocol error although it wraps io.ErrUnexpectedEOF, a connection cut mid-packet is not.
+func Test_logCommsErrorMalformedPacketDuringDisconnect(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		wire  []byte
+		level string
+	}{
+		{name: "malformed puback", wire: []byte{0x40, 0x01, 0x02}, level: "level=ERROR"},
+		{name: "empty puback", wire: []byte{0x40, 0x00}, level: "level=ERROR"},
+		{name: "cut mid-packet", wire: []byte{0x40, 0x02, 0x00}, level: "level=DEBUG"},
+		{name: "closed between packets", wire: nil, level: "level=DEBUG"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := packets.ReadPacket(bytes.NewReader(tt.wire))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := commsErrorWhileDisconnecting(err); !strings.Contains(got, tt.level) {
+				t.Fatalf("want %s for %v, got:\n%s", tt.level, err, got)
+			}
+		})
+	}
+}
+
+// Reads from, and then writes to, a real websocket that the server closes in different ways.
+func Test_logCommsErrorWebsocketCloseDuringDisconnect(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		code  int // 0 drops the connection without a close frame
+		level string
+	}{
+		{name: "normal closure", code: websocket.CloseNormalClosure, level: "level=DEBUG"},
+		{name: "going away", code: websocket.CloseGoingAway, level: "level=DEBUG"},
+		{name: "no status", code: websocket.CloseNoStatusReceived, level: "level=DEBUG"},
+		{name: "dropped", code: 0, level: "level=DEBUG"},
+		{name: "protocol error", code: websocket.CloseProtocolError, level: "level=ERROR"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer ws.Close()
+				if tt.code != 0 {
+					_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(tt.code, ""))
+					<-release // keep the connection open so that only the close frame is seen
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			conn, err := NewWebsocket("ws"+strings.TrimPrefix(srv.URL, "http"), nil, 5*time.Second, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+
+			_, err = packets.ReadPacket(conn)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := commsErrorWhileDisconnecting(err); !strings.Contains(got, tt.level) {
+				t.Fatalf("want %s for %v, got:\n%s", tt.level, err, got)
+			}
+			if tt.code == 0 {
+				return
+			}
+
+			// The close frame has been answered, so a late acknowledgement can no longer be written.
+			err = packets.NewControlPacket(packets.Puback).Write(conn)
+			if !errors.Is(err, websocket.ErrCloseSent) {
+				t.Fatalf("want websocket.ErrCloseSent, got %v", err)
+			}
+			logBuf := &syncBuffer{}
+			logWriteError(slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), "write", err)
+			if got := logBuf.String() + commsErrorWhileDisconnecting(err); strings.Contains(got, "level=ERROR") {
+				t.Fatalf("write to a closed websocket logged at error level:\n%s", got)
+			}
+		})
+	}
+}
+
+// commsErrorWhileDisconnecting returns what logCommsError logs for err during a clean disconnect.
+func commsErrorWhileDisconnecting(err error) string {
+	logBuf := &syncBuffer{}
+	c := NewClient(NewClientOptions().SetLogger(slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))).(*client)
+	c.status.forceConnectionStatus(disconnecting)
+	c.logCommsError("comms", err)
+	return logBuf.String()
 }

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/eclipse/paho.mqtt.golang/packets"
+	"github.com/gorilla/websocket"
 )
 
 var ErrMalformedSuback = packets.ErrMalformedSuback
@@ -276,7 +277,7 @@ func startIncomingComms(conn io.Reader,
 // client disconnects) is expected, so it is logged at debug level only.
 func logWriteError(logger *slog.Logger, msg string, err error) {
 	level := slog.LevelError
-	if errors.Is(err, net.ErrClosed) {
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, websocket.ErrCloseSent) {
 		level = slog.LevelDebug
 	}
 	logger.Log(context.Background(), level, msg, slog.String("error", err.Error()), slog.String("component", string(NET)))

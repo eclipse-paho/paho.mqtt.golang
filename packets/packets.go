@@ -109,6 +109,7 @@ var (
 	ErrorProtocolViolation            = errors.New("protocol Violation")
 	ErrPacketTooLarge                 = errors.New("incoming packet exceeds configured maximum size")
 	ErrUnexpectedBodyData             = errors.New("unexpected data at end of packet body")
+	ErrMalformedPacket                = errors.New("malformed packet")
 )
 
 // ConnErrors is a map of the errors codes constants for Connect()
@@ -188,7 +189,9 @@ func ReadPacketWithLimit(r io.Reader, maxPacketSize uint32) (ControlPacket, erro
 
 	body := bytes.NewBuffer(packetBytes)
 	if err = cp.Unpack(body); err != nil {
-		return nil, err
+		// The whole body has been read, so an io.EOF or io.ErrUnexpectedEOF here means that a field runs past the
+		// Remaining Length, not that the connection was closed. ErrMalformedPacket lets callers tell the two apart.
+		return nil, fmt.Errorf("%w: %s: %w", ErrMalformedPacket, PacketNames[fh.MessageType], err)
 	}
 	// MQTT 3.1.1 fixes the length of several packet bodies, so bytes left after the
 	// packet's fields mean the Remaining Length (section 2.2.3) does not match the
