@@ -86,7 +86,7 @@ func connectMQTT(conn io.ReadWriter, cm *packets.ConnectPacket, protocolVersion 
 		return packets.ErrNetworkError, false, err
 	}
 
-	rc, sessionPresent, err := verifyCONNACK(conn, logger, maxIncomingPacketSize)
+	rc, sessionPresent, err := verifyCONNACK(conn, logger, maxIncomingPacketSize, cm.ProtocolVersion)
 	return rc, sessionPresent, err
 }
 
@@ -94,10 +94,10 @@ func connectMQTT(conn io.ReadWriter, cm *packets.ConnectPacket, protocolVersion 
 // when the connection is first started.
 // This prevents receiving incoming data while resume
 // is in progress if clean session is false.
-func verifyCONNACK(conn io.Reader, logger *slog.Logger, maxIncomingPacketSize uint32) (byte, bool, error) {
+func verifyCONNACK(conn io.Reader, logger *slog.Logger, maxIncomingPacketSize uint32, protocolVersion byte) (byte, bool, error) {
 	logger.Debug("connect started", slog.String("component", string(NET)))
 
-	ca, err := packets.ReadPacketWithLimit(conn, maxIncomingPacketSize)
+	ca, err := packets.ReadPacketForVersion(conn, maxIncomingPacketSize, protocolVersion)
 	if err != nil {
 		logger.Error("connect got error", slog.String("error", err.Error()), slog.String("component", string(NET)))
 		return packets.ErrNetworkError, false, err
@@ -129,7 +129,7 @@ type inbound struct {
 // startIncoming initiates a goroutine that reads incoming messages off the wire and sends them to the channel (returned).
 // If there are any issues with the network connection then the returned channel will be closed and the goroutine will exit
 // (so closing the connection will terminate the goroutine)
-func startIncoming(conn io.Reader, logger *slog.Logger, maxIncomingPacketSize uint32) <-chan inbound {
+func startIncoming(conn io.Reader, logger *slog.Logger, maxIncomingPacketSize uint32, protocolVersion byte) <-chan inbound {
 	var err error
 	var cp packets.ControlPacket
 	ibound := make(chan inbound)
@@ -138,7 +138,7 @@ func startIncoming(conn io.Reader, logger *slog.Logger, maxIncomingPacketSize ui
 
 	go func() {
 		for {
-			if cp, err = packets.ReadPacketWithLimit(conn, maxIncomingPacketSize); err != nil {
+			if cp, err = packets.ReadPacketForVersion(conn, maxIncomingPacketSize, protocolVersion); err != nil {
 				// We do not want to log the error if it is due to the network connection having been closed
 				// elsewhere (i.e. after sending DisconnectPacket). Detecting this situation is the subject of
 				// https://github.com/golang/go/issues/4373
@@ -175,7 +175,7 @@ func startIncomingComms(conn io.Reader,
 	inboundFromStore <-chan packets.ControlPacket,
 	logger *slog.Logger,
 ) <-chan incomingComms {
-	ibound := startIncoming(conn, logger, c.getMaxIncomingPacketSize()) // Start goroutine that reads from network connection
+	ibound := startIncoming(conn, logger, c.getMaxIncomingPacketSize(), c.getProtocolVersion()) // Start goroutine that reads from network connection
 	output := make(chan incomingComms)
 
 	logger.Debug("startIncomingComms started", slog.String("component", string(NET)))
@@ -399,6 +399,7 @@ type commsFns interface {
 	UpdateLastSent()                         // Must be called whenever a packet is successfully sent
 	getWriteTimeOut() time.Duration          // Return the writetimeout (or 0 if none)
 	getMaxIncomingPacketSize() uint32        // Return the maximum accepted MQTT Remaining Length (or 0 if none)
+	getProtocolVersion() byte                // Return the MQTT protocol version in use on the connection
 	persistOutbound(m packets.ControlPacket) // add the packet to the outbound store
 	persistInbound(m packets.ControlPacket)  // add the packet to the inbound store
 	pingRespReceived()                       // Called when a ping response is received

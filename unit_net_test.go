@@ -96,6 +96,57 @@ func Test_startIncomingComms_rejectsOversizedPacket(t *testing.T) {
 	}
 }
 
+func Test_connectMQTT_connackFlags(t *testing.T) {
+	for _, tt := range []struct {
+		version uint
+		wantErr error
+	}{
+		{version: 3},
+		{version: 4, wantErr: packets.ErrInvalidFixedHeaderFlags},
+		{version: 0x83},
+		{version: 0x84, wantErr: packets.ErrInvalidFixedHeaderFlags},
+	} {
+		cp := packets.NewControlPacket(packets.Connect).(*packets.ConnectPacket)
+		cp.CleanSession = true
+		rw := struct {
+			io.Reader
+			io.Writer
+		}{bytes.NewReader([]byte{0x21, 0x02, 0x00, 0x00}), io.Discard}
+		if _, _, err := connectMQTT(rw, cp, tt.version, noopSLogger, 0); !errors.Is(err, tt.wantErr) {
+			t.Errorf("version %#x: error = %v, want %v", tt.version, err, tt.wantErr)
+		}
+	}
+}
+
+func Test_startIncomingComms_rejectsInvalidFlags(t *testing.T) {
+	// A PUBREL with DUP set is a valid resend in MQTT 3.1 but malformed in 3.1.1.
+	for _, tt := range []struct {
+		version byte
+		wantErr error
+	}{
+		{version: 3},
+		{version: 4, wantErr: packets.ErrInvalidFixedHeaderFlags},
+	} {
+		inboundFromStore := make(chan packets.ControlPacket)
+		close(inboundFromStore)
+		output := startIncomingComms(
+			bytes.NewReader([]byte{0x6a, 0x02, 0x00, 0x01}),
+			&testCommsFns{protocolVersion: tt.version},
+			inboundFromStore,
+			noopSLogger,
+		)
+		result := <-output
+		if !errors.Is(result.err, tt.wantErr) {
+			t.Errorf("version %d: error = %v, want %v", tt.version, result.err, tt.wantErr)
+		}
+		if acknowledged := result.outbound != nil; acknowledged != (tt.wantErr == nil) {
+			t.Errorf("version %d: acknowledged = %v", tt.version, acknowledged)
+		}
+		for range output { // wait for the reader to finish
+		}
+	}
+}
+
 // The decoder validates SUBACK values; the handler checks the number of results
 // against the original subscription before publishing them.
 func Test_startIncomingComms_subackReturnCodes(t *testing.T) {
@@ -188,6 +239,7 @@ func Test_startIncomingComms_subackReturnCodes(t *testing.T) {
 type testCommsFns struct {
 	token                 tokenCompletor
 	maxIncomingPacketSize uint32
+	protocolVersion       byte
 	freedIDs              []uint16
 }
 
@@ -209,6 +261,10 @@ func (c *testCommsFns) getWriteTimeOut() time.Duration {
 
 func (c *testCommsFns) getMaxIncomingPacketSize() uint32 {
 	return c.maxIncomingPacketSize
+}
+
+func (c *testCommsFns) getProtocolVersion() byte {
+	return c.protocolVersion
 }
 
 func (c *testCommsFns) persistOutbound(packets.ControlPacket) {}

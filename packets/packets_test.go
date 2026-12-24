@@ -201,6 +201,49 @@ func TestReadPacketWithLimitAcceptsPacketWithinLimit(t *testing.T) {
 	}
 }
 
+// Checks every flag combination of every packet type against MQTT 3.1.1 section 2.2.2.
+func TestReadPacketForVersionFlags(t *testing.T) {
+	bodies := map[byte][]byte{
+		Connect:     {0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 0, 0, 0},
+		Connack:     {0, 0},
+		Puback:      {0, 1},
+		Pubrec:      {0, 1},
+		Pubrel:      {0, 1},
+		Pubcomp:     {0, 1},
+		Subscribe:   {0, 1, 0, 1, 'a', 0},
+		Suback:      {0, 1, 0},
+		Unsubscribe: {0, 1, 0, 1, 'a'},
+		Unsuback:    {0, 1},
+		Pingreq:     {},
+		Pingresp:    {},
+		Disconnect:  {},
+	}
+	for messageType := byte(Connect); messageType <= Disconnect; messageType++ {
+		for flags := byte(0); flags < 16; flags++ {
+			body := bodies[messageType]
+			valid := flags == 0
+			switch messageType {
+			case Publish:
+				body = []byte{0, 1, 'a', 0, 1}
+				valid = flags != 8 && flags != 9 // DUP with QoS 0
+			case Pubrel, Subscribe, Unsubscribe:
+				valid = flags == 2
+			}
+			wire := append([]byte{messageType<<4 | flags, byte(len(body))}, body...)
+			for _, version := range []byte{0, 3, 4, 0x83, 0x84} {
+				packet, err := ReadPacketForVersion(bytes.NewReader(wire), 0, version)
+				if !valid && (version == 4 || version == 0x84) {
+					if packet != nil || !errors.Is(err, ErrInvalidFixedHeaderFlags) {
+						t.Errorf("%s flags %04b version %#x: got (%v, %v), want ErrInvalidFixedHeaderFlags", PacketNames[messageType], flags, version, packet, err)
+					}
+				} else if err != nil {
+					t.Errorf("%s flags %04b version %#x: %v", PacketNames[messageType], flags, version, err)
+				}
+			}
+		}
+	}
+}
+
 func TestReadPacketMessageID(t *testing.T) {
 	for _, header := range []byte{0x40, 0x50, 0x62, 0x70, 0x90, 0xb0} {
 		t.Run(PacketNames[header>>4], func(t *testing.T) {

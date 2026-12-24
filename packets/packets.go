@@ -109,6 +109,7 @@ var (
 	ErrorProtocolViolation            = errors.New("protocol Violation")
 	ErrPacketTooLarge                 = errors.New("incoming packet exceeds configured maximum size")
 	ErrUnexpectedBodyData             = errors.New("unexpected data at end of packet body")
+	ErrInvalidFixedHeaderFlags        = errors.New("invalid fixed header flags")
 )
 
 // ConnErrors is a map of the errors codes constants for Connect()
@@ -152,6 +153,16 @@ func ReadPacket(r io.Reader) (ControlPacket, error) {
 // Remaining Length exceeds maxPacketSize before allocating a payload buffer. A
 // maxPacketSize of 0 disables the limit.
 func ReadPacketWithLimit(r io.Reader, maxPacketSize uint32) (ControlPacket, error) {
+	return ReadPacketForVersion(r, maxPacketSize, 0)
+}
+
+// ReadPacketForVersion behaves like ReadPacketWithLimit, but also rejects packets
+// whose fixed header flags are not permitted by protocolVersion (as sent in the
+// CONNECT packet). Only MQTT 3.1.1 (4, or 0x84 for a bridge) requires a receiver to
+// check the flags. MQTT 3.1 allows DUP on a resent PUBREL, SUBSCRIBE or UNSUBSCRIBE
+// and describes the other flags as unused, so they are not checked for any other
+// version.
+func ReadPacketForVersion(r io.Reader, maxPacketSize uint32, protocolVersion byte) (ControlPacket, error) {
 	var fh FixedHeader
 	b := make([]byte, 1)
 
@@ -175,6 +186,9 @@ func ReadPacketWithLimit(r io.Reader, maxPacketSize uint32) (ControlPacket, erro
 	cp, err := NewControlPacketWithHeader(fh)
 	if err != nil {
 		return nil, err
+	}
+	if protocolVersion&0x7f == 4 && !fh.validFlags() {
+		return nil, fmt.Errorf("%w: %s", ErrInvalidFixedHeaderFlags, fh)
 	}
 
 	packetBytes := make([]byte, fh.RemainingLength)
@@ -334,6 +348,19 @@ func (fh *FixedHeader) unpack(typeAndFlags byte, r io.Reader) error {
 	var err error
 	fh.RemainingLength, err = decodeLength(r)
 	return err
+}
+
+// validFlags reports whether the flags are permitted by MQTT 3.1.1 section 2.2.2.
+// The PUBLISH QoS range is not checked here.
+func (fh FixedHeader) validFlags() bool {
+	switch fh.MessageType {
+	case Publish:
+		return !fh.Dup || fh.Qos > 0 // [MQTT-3.3.1-2]
+	case Pubrel, Subscribe, Unsubscribe:
+		return !fh.Dup && fh.Qos == 1 && !fh.Retain
+	default:
+		return !fh.Dup && fh.Qos == 0 && !fh.Retain
+	}
 }
 
 func decodeByte(b io.Reader) (byte, error) {

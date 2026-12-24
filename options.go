@@ -295,6 +295,8 @@ func (o *ClientOptions) SetPingTimeout(k time.Duration) *ClientOptions {
 
 // SetProtocolVersion sets the MQTT version to be used to connect to the
 // broker. Legitimate values are currently 3 - MQTT 3.1 or 4 - MQTT 3.1.1
+// With MQTT 3.1.1 the connection is closed if the broker sends a packet with
+// invalid fixed header flags; these flags are not checked with MQTT 3.1.
 func (o *ClientOptions) SetProtocolVersion(pv uint) *ClientOptions {
 	if (pv >= 3 && pv <= 4) || (pv > 0x80) {
 		o.ProtocolVersion = pv

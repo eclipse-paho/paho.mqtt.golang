@@ -1361,6 +1361,11 @@ func (c *client) getMaxIncomingPacketSize() uint32 {
 	return c.options.MaxIncomingPacketSize
 }
 
+// getProtocolVersion returns the MQTT protocol version in use on the connection.
+func (c *client) getProtocolVersion() byte {
+	return byte(c.options.ProtocolVersion)
+}
+
 // persistOutbound adds the packet to the outbound store
 func (c *client) persistOutbound(m packets.ControlPacket) {
 	persistOutbound(c.persist, m, c.logger)
