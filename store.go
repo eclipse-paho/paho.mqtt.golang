@@ -92,6 +92,10 @@ func persistOutbound(s Store, m packets.ControlPacket, logger *slog.Logger) {
 			// Sending puback. delete matching publish
 			// from ibound
 			s.Del(inboundKeyFromMID(m.Details().MessageID))
+		case *packets.PubrecPacket:
+			// Sending pubrec. replace the matching publish in ibound
+			// so a resent copy (DUP set) is not delivered again
+			s.Put(inboundKeyFromMID(m.Details().MessageID), m)
 		}
 	case 1:
 		switch m.(type) {

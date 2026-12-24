@@ -148,6 +148,9 @@ type client struct {
 	conn   net.Conn   // the network connection must only be set with connMu locked (only used when starting/stopping workers)
 	connMu sync.Mutex // mutex for the connection (again only used in two functions)
 
+	inboundMu      sync.Mutex // serialises inbound store updates for QoS 1/2 flows (incoming packets vs. ACKs from handlers)
+	inboundSession uint64     // incremented when a new session starts, so ACKs from an earlier session can be recognised (guarded by inboundMu)
+
 	stop         chan struct{}  // Closed to request that workers stop
 	workers      sync.WaitGroup // used to wait for workers to complete (ping, keepalive, errwatch, resume)
 	commsStopped chan struct{}  // closed when the comms routines have stopped (kept running until after workers have closed to avoid deadlocks)
@@ -316,13 +319,15 @@ func (c *client) Connect() Token {
 			}
 			return
 		}
+		if c.options.CleanSession {
+			c.persist.Reset() // must be done before the workers start, otherwise the state of a newly received message may be lost
+		}
+		c.discardInboundState(t.sessionPresent)
 		inboundFromStore := make(chan packets.ControlPacket)           // there may be some inbound comms packets in the store that are awaiting processing
 		if c.startCommsWorkers(conn, connectionUp, inboundFromStore) { // note that this takes care of updating the status (to connected or disconnected)
 			// Take care of any messages in the store
 			if !c.options.CleanSession {
 				c.resume(c.options.ResumeSubs, inboundFromStore)
-			} else {
-				c.persist.Reset()
 			}
 		} else { // Note: With the new status subsystem this should only happen if Disconnect called simultaneously with the above
 			c.logger.Info("Connect() called but connection established in another goroutine", slog.String("component", string(CLI)))
@@ -353,12 +358,13 @@ func (c *client) reconnect(connectionUp connCompletedFn) {
 	}
 
 	var attemptCount int
+	var sessionPresent bool
 	for {
 		if nil != c.options.OnReconnecting {
 			c.options.OnReconnecting(c, &c.options)
 		}
 		var err error
-		conn, _, _, err = c.attemptConnection(true, attemptCount)
+		conn, _, sessionPresent, err = c.attemptConnection(true, attemptCount)
 		if err == nil {
 			break
 		}
@@ -375,6 +381,7 @@ func (c *client) reconnect(connectionUp connCompletedFn) {
 		}
 	}
 
+	c.discardInboundState(sessionPresent)
 	inboundFromStore := make(chan packets.ControlPacket)           // there may be some inbound comms packets in the store that are awaiting processing
 	if c.startCommsWorkers(conn, connectionUp, inboundFromStore) { // note that this takes care of updating the status (to connected or disconnected)
 		c.resume(c.options.ResumeSubs, inboundFromStore)
@@ -1236,6 +1243,12 @@ func (c *client) resume(subscription bool, ibound chan packets.ControlPacket) {
 					c.logger.Debug("resume exiting due to stop (ibound <- packet)", slog.String("component", string(STR)))
 					return
 				}
+			case *packets.PubrecPacket:
+				// PUBREC was sent; keep it until PUBREL arrives so a resent PUBLISH is not delivered again
+				c.logger.Debug("loaded pending pubrec", slog.String("messageID", fmt.Sprintf("%d", details.MessageID)), slog.String("component", string(STR)))
+			case *packets.PublishPacket:
+				// Stored PUBLISH packets were removed by discardInboundState before this connection started, so this one
+				// was received on this connection. Its ACK needs it to record PUBREC, so leave it in place.
 			default:
 				c.logger.Error("invalid message type in store (discarded)",
 					slog.String("type", fmt.Sprintf("%T", packet)),
@@ -1361,14 +1374,84 @@ func (c *client) getMaxIncomingPacketSize() uint32 {
 	return c.options.MaxIncomingPacketSize
 }
 
+// discardInboundState removes inbound store entries that must not be carried into a new connection. It must be called
+// before the comms workers start, so that nothing received on the new connection can be removed.
+//
+// Stored inbound PUBLISH packets are always removed (if the session is present the broker will resend them). If the
+// broker has no session for us, it has forgotten every inbound flow and may reuse their packet identifiers, so stored
+// PUBREC and PUBREL entries are removed too. Otherwise a new PUBLISH that reuses an identifier, and is resent with DUP
+// set, would be acknowledged without being delivered. For the same reason, ACKs for messages received in the earlier
+// session are ignored from here on (see inboundSessionCheck). Outbound entries are not changed.
+//
+// MQTT 3.1 brokers do not report whether the session is present, so sessionPresent is always false for them. Removing
+// the entries may lead to a duplicate delivery; keeping them could suppress a new message if the session was lost.
+func (c *client) discardInboundState(sessionPresent bool) {
+	keepFlows := sessionPresent && !c.options.CleanSession
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	if !keepFlows {
+		c.inboundSession++
+	}
+	for _, key := range c.persist.All() {
+		if !isKeyInbound(key) {
+			continue
+		}
+		switch c.persist.Get(key).(type) {
+		case nil:
+			continue
+		case *packets.PubrecPacket, *packets.PubrelPacket:
+			if keepFlows {
+				continue
+			}
+		}
+		c.persist.Del(key)
+	}
+}
+
+// inboundSessionCheck returns a function that reports whether the session that is current now is still the current one.
+// The returned function must be called with inboundMu held.
+func (c *client) inboundSessionCheck() func() bool {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	session := c.inboundSession
+	return func() bool { return c.inboundSession == session }
+}
+
 // persistOutbound adds the packet to the outbound store
 func (c *client) persistOutbound(m packets.ControlPacket) {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
 	persistOutbound(c.persist, m, c.logger)
 }
 
 // persistInbound adds the packet to the inbound store
 func (c *client) persistInbound(m packets.ControlPacket) {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
 	persistInbound(c.persist, m, c.logger)
+}
+
+// persistInboundPublish adds an incoming PUBLISH to the inbound store, unless it is a resent QoS 2 PUBLISH (DUP set)
+// for which PUBREC has already been sent. In that case the stored PUBREC is kept and true is returned.
+// The check and the write are done under inboundMu so that a PUBREC stored by the application's ACK cannot be
+// overwritten by a retransmission that was checked before the PUBREC was stored.
+func (c *client) persistInboundPublish(p *packets.PublishPacket) (pubrecSent bool) {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	if p.Qos == 2 && p.Dup {
+		if _, ok := c.persist.Get(inboundKeyFromMID(p.MessageID)).(*packets.PubrecPacket); ok {
+			return true
+		}
+	}
+	persistInbound(c.persist, p, c.logger)
+	return false
+}
+
+// pubrecSent returns true if PUBREC has been sent for the inbound QoS 2 PUBLISH with this id (and PUBREL has not yet
+// been received)
+func (c *client) pubrecSent(id uint16) bool {
+	_, ok := c.persist.Get(inboundKeyFromMID(id)).(*packets.PubrecPacket)
+	return ok
 }
 
 // pingRespReceived will be called by the network routines when a ping response is received
