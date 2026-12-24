@@ -503,7 +503,9 @@ func startComms(conn net.Conn, // Network connection (must be active)
 // WARNING sendAck may be called at any time (even after the connection is dead). At the time of writing ACK sent after
 // connection loss will be dropped (this is not ideal)
 // persistMu must be the mutex that guards inbound store updates made by the comms routines (client.inboundMu).
-func ackFunc(sendAck func(*PacketAndToken), persist Store, persistMu *sync.Mutex, packet *packets.PublishPacket, logger *slog.Logger) func() {
+// currentSession is called with persistMu held and must return false once the session that packet was received in has
+// ended; the ACK is then ignored because the broker may have reused the packet identifier for another message.
+func ackFunc(sendAck func(*PacketAndToken), persist Store, persistMu *sync.Mutex, currentSession func() bool, packet *packets.PublishPacket, logger *slog.Logger) func() {
 	return func() {
 		switch packet.Qos {
 		case 2:
@@ -517,6 +519,11 @@ func ackFunc(sendAck func(*PacketAndToken), persist Store, persistMu *sync.Mutex
 			// If the store holds a different PUBLISH, the identifier has been reused, so PUBREC is not sent either: the
 			// broker would take it as the acknowledgement of the newer PUBLISH.
 			persistMu.Lock()
+			if !currentSession() {
+				persistMu.Unlock()
+				logger.Debug("not sending pubrec, session has ended", slog.Uint64("messageID", uint64(packet.MessageID)), slog.String("component", string(NET)))
+				return
+			}
 			reused := false
 			if stored, ok := persist.Get(inboundKeyFromMID(packet.MessageID)).(*packets.PublishPacket); ok {
 				if samePublish(stored, packet) {
@@ -537,6 +544,11 @@ func ackFunc(sendAck func(*PacketAndToken), persist Store, persistMu *sync.Mutex
 			pa.MessageID = packet.MessageID
 			logger.Debug("putting puback msg on obound", slog.String("component", string(NET)))
 			persistMu.Lock()
+			if !currentSession() {
+				persistMu.Unlock()
+				logger.Debug("not sending puback, session has ended", slog.Uint64("messageID", uint64(packet.MessageID)), slog.String("component", string(NET)))
+				return
+			}
 			persistOutbound(persist, pa, logger) // May fail if store has been closed
 			persistMu.Unlock()
 			sendAck(&PacketAndToken{p: pa, t: nil})

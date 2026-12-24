@@ -185,13 +185,15 @@ func (r *router) matchAndDispatch(messages <-chan *packets.PublishPacket, order 
 		}
 	}
 
+	currentSession := client.inboundSessionCheck() // all messages come from one connection, so belong to one session
+
 	go func() { // Main go routine handling inbound messages
 		var handlers []MessageHandler
 		for message := range messages {
 			// DEBUG.Println(ROU, "matchAndDispatch received message")
 			sent := false
 			r.RLock()
-			m := messageFromPublish(message, ackFunc(sendAck, client.persist, &client.inboundMu, message, r.logger))
+			m := messageFromPublish(message, ackFunc(sendAck, client.persist, &client.inboundMu, currentSession, message, r.logger))
 			for e := r.routes.Front(); e != nil; e = e.Next() {
 				if e.Value.(*route).match(message.TopicName) {
 					if order {

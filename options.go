@@ -177,6 +177,10 @@ func newDefaultClientLogger() *slog.Logger {
 // Default values for hostname is "127.0.0.1", for schema is "tcp://".
 //
 // An example broker URI would look like: tcp://foobar.com:1883
+//
+// When more than one broker is added and CleanSession is false, the brokers must share session state (e.g. be nodes of
+// one cluster). The client holds a single set of session state, so switching between independent brokers may lead to
+// messages being lost or duplicated.
 func (o *ClientOptions) AddBroker(server string) *ClientOptions {
 	if len(server) > 0 && server[0] == ':' {
 		server = "127.0.0.1" + server

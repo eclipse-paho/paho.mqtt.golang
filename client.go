@@ -148,7 +148,8 @@ type client struct {
 	conn   net.Conn   // the network connection must only be set with connMu locked (only used when starting/stopping workers)
 	connMu sync.Mutex // mutex for the connection (again only used in two functions)
 
-	inboundMu sync.Mutex // serialises inbound store updates for QoS 1/2 flows (incoming packets vs. ACKs from handlers)
+	inboundMu      sync.Mutex // serialises inbound store updates for QoS 1/2 flows (incoming packets vs. ACKs from handlers)
+	inboundSession uint64     // incremented when a new session starts, so ACKs from an earlier session can be recognised (guarded by inboundMu)
 
 	stop         chan struct{}  // Closed to request that workers stop
 	workers      sync.WaitGroup // used to wait for workers to complete (ping, keepalive, errwatch, resume)
@@ -318,14 +319,15 @@ func (c *client) Connect() Token {
 			}
 			return
 		}
+		if c.options.CleanSession {
+			c.persist.Reset() // must be done before the workers start, otherwise the state of a newly received message may be lost
+		}
 		c.discardInboundState(t.sessionPresent)
 		inboundFromStore := make(chan packets.ControlPacket)           // there may be some inbound comms packets in the store that are awaiting processing
 		if c.startCommsWorkers(conn, connectionUp, inboundFromStore) { // note that this takes care of updating the status (to connected or disconnected)
 			// Take care of any messages in the store
 			if !c.options.CleanSession {
 				c.resume(c.options.ResumeSubs, inboundFromStore)
-			} else {
-				c.persist.Reset()
 			}
 		} else { // Note: With the new status subsystem this should only happen if Disconnect called simultaneously with the above
 			c.logger.Info("Connect() called but connection established in another goroutine", slog.String("component", string(CLI)))
@@ -1378,11 +1380,18 @@ func (c *client) getMaxIncomingPacketSize() uint32 {
 // Stored inbound PUBLISH packets are always removed (if the session is present the broker will resend them). If the
 // broker has no session for us, it has forgotten every inbound flow and may reuse their packet identifiers, so stored
 // PUBREC and PUBREL entries are removed too. Otherwise a new PUBLISH that reuses an identifier, and is resent with DUP
-// set, would be acknowledged without being delivered. Outbound entries are not changed.
+// set, would be acknowledged without being delivered. For the same reason, ACKs for messages received in the earlier
+// session are ignored from here on (see inboundSessionCheck). Outbound entries are not changed.
+//
+// MQTT 3.1 brokers do not report whether the session is present, so sessionPresent is always false for them. Removing
+// the entries may lead to a duplicate delivery; keeping them could suppress a new message if the session was lost.
 func (c *client) discardInboundState(sessionPresent bool) {
 	keepFlows := sessionPresent && !c.options.CleanSession
 	c.inboundMu.Lock()
 	defer c.inboundMu.Unlock()
+	if !keepFlows {
+		c.inboundSession++
+	}
 	for _, key := range c.persist.All() {
 		if !isKeyInbound(key) {
 			continue
@@ -1397,6 +1406,15 @@ func (c *client) discardInboundState(sessionPresent bool) {
 		}
 		c.persist.Del(key)
 	}
+}
+
+// inboundSessionCheck returns a function that reports whether the session that is current now is still the current one.
+// The returned function must be called with inboundMu held.
+func (c *client) inboundSessionCheck() func() bool {
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	session := c.inboundSession
+	return func() bool { return c.inboundSession == session }
 }
 
 // persistOutbound adds the packet to the outbound store
