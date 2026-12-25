@@ -110,7 +110,10 @@ identifier; this is as per the [spec](https://docs.oasis-open.org/mqtt/mqtt/v3.1
 * A `MessageHandler` (called when a new message is received) must not block (unless 
   `ClientOptions.SetOrderMatters(false)` set). If you wish to perform a long-running task, or publish a message, then 
   please use a go routine (blocking in the handler is a common cause of unexpected `pingresp 
-not received, disconnecting` errors). 
+not received, disconnecting` errors). Waiting on a `Publish` token inside a handler is particularly risky: the 
+acknowledgement can be queued behind an incoming message that cannot be delivered until the handler returns. The 
+connection then times out, but the client cannot reconnect (and `OnConnectionLost` is not called) until the handler 
+returns, which it never does; the only sign is a `WARN` log entry ("still waiting for comms workers to stop"). 
 * When QOS1+ subscriptions have been created previously and you connect with `CleanSession` set to false it is possible 
 that the broker will deliver retained messages before `Subscribe` can be called. To process these messages either 
 configure a handler with `AddRoute` or set a `DefaultPublishHandler`. If there is no handler (or `DefaultPublishHandler`) 
