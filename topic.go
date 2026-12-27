@@ -36,6 +36,10 @@ var ErrInvalidTopicEmptyString = errors.New("invalid Topic; empty string")
 // the last
 var ErrInvalidTopicMultilevel = errors.New("invalid Topic; multi-level wildcard must be last level")
 
+// ErrInvalidTopicWildcard is the error returned when a topic string
+// contains a wildcard that does not occupy an entire level
+var ErrInvalidTopicWildcard = errors.New("invalid Topic; wildcard must occupy an entire level")
+
 // Topic Names and Topic Filters
 // The MQTT v3.1.1 spec clarifies a number of ambiguities with regard
 // to the validity of Topic strings.
@@ -50,6 +54,7 @@ var ErrInvalidTopicMultilevel = errors.New("invalid Topic; multi-level wildcard 
 // - A TopicName may not contain a wildcard.
 // - A TopicFilter may only have a # (multi-level) wildcard as the last level.
 // - A TopicFilter may contain any number of + (single-level) wildcards.
+// - A wildcard must occupy an entire level of a TopicFilter.
 // - A TopicFilter with a # will match the absence of a level
 //     Example:  a subscription to "foo/#" will match messages published to "foo".
 
@@ -80,6 +85,12 @@ func validateTopicAndQos(topic string, qos byte) error {
 	for i, level := range levels {
 		if level == "#" && i != len(levels)-1 {
 			return ErrInvalidTopicMultilevel
+		}
+		if level != "#" && strings.Contains(level, "#") {
+			return ErrInvalidTopicWildcard
+		}
+		if level != "+" && strings.Contains(level, "+") {
+			return ErrInvalidTopicWildcard
 		}
 	}
 

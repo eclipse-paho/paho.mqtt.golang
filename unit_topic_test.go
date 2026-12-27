@@ -49,3 +49,40 @@ func Test_ValidateTopicAndQos_H(t *testing.T) {
 		t.Fatalf("invalid error for bad multilevel topic filter")
 	}
 }
+
+func Test_ValidateTopicAndQos_WildcardLevel(t *testing.T) {
+	for _, topic := range []string{
+		"device/sensor-+/telemetry",
+		"devices/+/telemetry+",
+		"a/+b",
+		"a/b+",
+		"foo#",
+		"a/b#",
+		"a/#b",
+		"#a",
+		"##",
+		"++",
+	} {
+		if e := validateTopicAndQos(topic, 0); e != ErrInvalidTopicWildcard {
+			t.Errorf("validateTopicAndQos(%q) = %v, want %v", topic, e, ErrInvalidTopicWildcard)
+		}
+	}
+}
+
+func Test_ValidateTopicAndQos_ValidWildcards(t *testing.T) {
+	for _, topic := range []string{
+		"devices/+/telemetry",
+		"a/+/+",
+		"a/+/#",
+		"a/#",
+		"#",
+		"+",
+		"/+",
+		"a//b",
+		"$share/group/+/telemetry",
+	} {
+		if e := validateTopicAndQos(topic, 0); e != nil {
+			t.Errorf("validateTopicAndQos(%q) = %v, want nil", topic, e)
+		}
+	}
+}
