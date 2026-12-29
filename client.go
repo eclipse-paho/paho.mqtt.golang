@@ -613,10 +613,31 @@ func (c *client) internalConnLost(whyConnLost error) {
 		return
 	}
 
+	// Subscribe/Unsubscribe tokens that will not be resumed can only fail now, so complete them before waiting on the
+	// workers. A message handler waiting on one (e.g. Subscribe(...).Wait() with OrderMatters(true)) would otherwise
+	// block the router, so the workers would never stop, OnConnectionLost would never be called and the client would
+	// never reconnect.
+	if !c.options.ResumeSubs {
+		c.messageIds.cleanUpSubscribe() // completes SUB/UNSUB tokens
+	}
+
 	// It may take a while for the disconnection to complete whatever called us needs to exit cleanly so finish in goRoutine
 	go func() {
 		c.logger.Debug("internalConnLost waiting on workers", slog.String("component", string(CLI)))
-		<-stopDone
+		// Publish tokens are kept for resending after reconnecting, so a handler waiting on one cannot be released
+		// here. Warn, because nothing else reports that the client is stuck.
+		warnAfter := c.options.PingTimeout
+		if warnAfter <= 0 {
+			warnAfter = 10 * time.Second
+		}
+		slow := time.NewTimer(warnAfter)
+		select {
+		case <-stopDone:
+		case <-slow.C:
+			c.logger.Warn("connection lost but still waiting for comms workers to stop; a message handler that has not returned (e.g. one waiting on a token with OrderMatters(true)) prevents reconnection", slog.String("component", string(CLI)))
+			<-stopDone
+		}
+		slow.Stop()
 		c.logger.Debug("internalConnLost workers stopped", slog.String("component", string(CLI)))
 
 		reConnDone, err := disDone(true)
@@ -630,8 +651,6 @@ func (c *client) internalConnLost(whyConnLost error) {
 
 		if c.options.CleanSession && !reconnect {
 			c.messageIds.cleanUp() // completes PUB/SUB/UNSUB tokens
-		} else if !c.options.ResumeSubs {
-			c.messageIds.cleanUpSubscribe() // completes SUB/UNSUB tokens
 		}
 		if reconnect {
 			go c.reconnect(reConnDone) // Will set connection status to reconnecting

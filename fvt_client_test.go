@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1783,5 +1784,145 @@ func Test_Ack_After_Disconnect(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Error("Timed out waiting for ackCalled")
+	}
+}
+
+// publishRetained publishes count retained messages under prefix (or clears them when payload is "") so that a later
+// subscription to prefix+"/+" receives them immediately.
+func publishRetained(t *testing.T, clientID, prefix string, count int, payload string) {
+	t.Helper()
+	ops := NewClientOptions().AddBroker(FVTTCP).SetClientID(clientID)
+	c := NewClient(ops)
+	if token := c.Connect(); token.Wait() && token.Error() != nil {
+		t.Fatalf("Error on Client.Connect(): %v", token.Error())
+	}
+	for i := 0; i < count; i++ {
+		if token := c.Publish(fmt.Sprintf("%s/%d", prefix, i), 1, true, payload); token.Wait() && token.Error() != nil {
+			t.Fatalf("Error on Client.Publish(): %v", token.Error())
+		}
+	}
+	c.Disconnect(250)
+}
+
+// Test_HandlerSubscribeWaitDoesNotBlockReconnect checks that a handler waiting on a Subscribe token (with the default
+// OrderMatters(true)) does not stop the client from detecting the lost connection and reconnecting. The SUBACK for the
+// second subscription is queued behind retained messages that cannot be delivered while the handler runs, so the
+// connection times out; the handler's token must then complete with an error so the workers can stop.
+// See issues #593, #598 and #621.
+func Test_HandlerSubscribeWaitDoesNotBlockReconnect(t *testing.T) {
+	topic := "/test/HandlerSubscribeWait"
+	publishRetained(t, "hsw-pub", topic+"/retained", 3, "retained")
+	defer publishRetained(t, "hsw-clear", topic+"/retained", 3, "")
+
+	ops := NewClientOptions().AddBroker(FVTTCP).SetClientID("hsw-sub").
+		SetKeepAlive(2 * time.Second).SetPingTimeout(time.Second).
+		SetAutoReconnect(true).SetMaxReconnectInterval(time.Second)
+	connected := make(chan struct{}, 2)
+	connLost := make(chan struct{}, 1)
+	handlerDone := make(chan error, 1)
+	var once sync.Once
+	trigger := func(c Client, _ Message) {
+		once.Do(func() {
+			if token := c.Subscribe(topic+"/retained/+", 1, func(Client, Message) {}); token.Wait() && token.Error() != nil {
+				handlerDone <- fmt.Errorf("first subscribe: %w", token.Error())
+				return
+			}
+			token := c.Subscribe(topic+"/other", 1, func(Client, Message) {})
+			token.Wait()
+			handlerDone <- token.Error()
+		})
+	}
+	ops.SetOnConnectHandler(func(c Client) {
+		c.Subscribe(topic+"/trigger", 1, trigger)
+		connected <- struct{}{}
+	})
+	ops.SetConnectionLostHandler(func(Client, error) { connLost <- struct{}{} })
+	c := NewClient(ops)
+	if token := c.Connect(); token.Wait() && token.Error() != nil {
+		t.Fatalf("Error on Client.Connect(): %v", token.Error())
+	}
+	defer c.Disconnect(250)
+	<-connected
+
+	if token := c.Publish(topic+"/trigger", 1, false, "go"); token.Wait() && token.Error() != nil {
+		t.Fatalf("Error on Client.Publish(): %v", token.Error())
+	}
+
+	timeout := time.After(20 * time.Second)
+	select {
+	case err := <-handlerDone:
+		if err == nil {
+			t.Fatal("second subscribe unexpectedly succeeded; the handler did not block the SUBACK")
+		}
+	case <-timeout:
+		t.Fatal("handler still blocked in Subscribe(...).Wait() after the connection timed out")
+	}
+	select {
+	case <-connLost:
+	case <-timeout:
+		t.Fatal("OnConnectionLost was not called")
+	}
+	select {
+	case <-connected:
+	case <-timeout:
+		t.Fatal("client did not reconnect")
+	}
+}
+
+// Test_HandlerPublishWaitWarns checks the case that cannot be released: a handler waiting on a Publish token whose
+// PUBACK is queued behind undeliverable retained messages. The client must log a warning while the lost connection
+// waits for the handler, and must reconnect once the handler returns.
+func Test_HandlerPublishWaitWarns(t *testing.T) {
+	topic := "/test/HandlerPublishWait"
+	publishRetained(t, "hpw-pub", topic+"/retained", 3, "retained")
+	defer publishRetained(t, "hpw-clear", topic+"/retained", 3, "")
+
+	var logs syncBuffer
+	ops := NewClientOptions().AddBroker(FVTTCP).SetClientID("hpw-sub").
+		SetKeepAlive(2 * time.Second).SetPingTimeout(time.Second).
+		SetAutoReconnect(true).SetMaxReconnectInterval(time.Second).
+		SetLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	connected := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var once sync.Once
+	trigger := func(c Client, _ Message) {
+		once.Do(func() {
+			c.Subscribe(topic+"/retained/+", 1, func(Client, Message) {}).Wait()
+			token := c.Publish(topic+"/out", 1, false, "x")
+			select { // stands in for token.Wait(), so the test can release the handler
+			case <-token.Done():
+			case <-release:
+			}
+		})
+	}
+	ops.SetOnConnectHandler(func(c Client) {
+		c.Subscribe(topic+"/trigger", 1, trigger)
+		connected <- struct{}{}
+	})
+	c := NewClient(ops)
+	if token := c.Connect(); token.Wait() && token.Error() != nil {
+		t.Fatalf("Error on Client.Connect(): %v", token.Error())
+	}
+	defer c.Disconnect(250)
+	<-connected
+
+	if token := c.Publish(topic+"/trigger", 1, false, "go"); token.Wait() && token.Error() != nil {
+		t.Fatalf("Error on Client.Publish(): %v", token.Error())
+	}
+
+	const warning = "still waiting for comms workers to stop"
+	deadline := time.Now().Add(20 * time.Second)
+	for !strings.Contains(logs.String(), warning) {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("no warning about the blocked handler; logs:\n%s", logs.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	close(release)
+	select {
+	case <-connected:
+	case <-time.After(20 * time.Second):
+		t.Fatal("client did not reconnect after the handler returned")
 	}
 }
