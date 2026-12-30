@@ -56,7 +56,11 @@ func (s *SubscribePacket) Write(w io.Writer) error {
 		return err
 	}
 
-	body.Write(encodeUint16(s.MessageID))
+	mid, err := encodeMessageID(Subscribe, s.MessageID)
+	if err != nil {
+		return err
+	}
+	body.Write(mid)
 	for i, topic := range s.Topics {
 		body.Write(encodeString(topic))
 		body.WriteByte(s.Qoss[i])
@@ -75,7 +79,7 @@ func (s *SubscribePacket) Write(w io.Writer) error {
 // header has been read
 func (s *SubscribePacket) Unpack(b io.Reader) error {
 	var err error
-	s.MessageID, err = decodeUint16(b)
+	s.MessageID, err = decodeMessageID(Subscribe, b)
 	if err != nil {
 		return err
 	}

@@ -22,6 +22,7 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -190,6 +191,7 @@ func startIncomingComms(conn io.Reader,
 
 			var msg packets.ControlPacket
 			var ok bool
+			var fromWire bool
 			select {
 			case msg, ok = <-inboundFromStore:
 				if !ok {
@@ -211,7 +213,14 @@ func startIncomingComms(conn io.Reader,
 					continue // Usually the channel will be closed immediately after sending an error but safer that we do not assume this
 				}
 				msg = ibMsg.cp
+				fromWire = true
+			}
 
+			if err := validateInboundMessageID(msg); err != nil {
+				output <- incomingComms{err: err}
+				continue
+			}
+			if fromWire {
 				c.persistInbound(msg)
 				c.UpdateLastReceived() // Notify keepalive logic that we recently received a packet
 			}
@@ -481,6 +490,43 @@ func startComms(conn net.Conn, // Network connection (must be active)
 	return outPublish, outError
 }
 
+// validateInboundMessageID rejects inbound control packets that carry the
+// reserved Packet Identifier 0 (MQTT-2.3.1-1) as defense-in-depth alongside
+// packet decoder validation (e.g. for packets replayed from a custom store).
+func validateInboundMessageID(msg packets.ControlPacket) error {
+	switch m := msg.(type) {
+	case *packets.PublishPacket:
+		if m.Qos > 0 && m.MessageID == 0 {
+			return fmt.Errorf("%w: PUBLISH packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	case *packets.PubackPacket:
+		if m.MessageID == 0 {
+			return fmt.Errorf("%w: PUBACK packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	case *packets.PubrecPacket:
+		if m.MessageID == 0 {
+			return fmt.Errorf("%w: PUBREC packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	case *packets.PubrelPacket:
+		if m.MessageID == 0 {
+			return fmt.Errorf("%w: PUBREL packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	case *packets.PubcompPacket:
+		if m.MessageID == 0 {
+			return fmt.Errorf("%w: PUBCOMP packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	case *packets.SubackPacket:
+		if m.MessageID == 0 {
+			return fmt.Errorf("%w: SUBACK packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	case *packets.UnsubackPacket:
+		if m.MessageID == 0 {
+			return fmt.Errorf("%w: UNSUBACK packet requires a non-zero message ID", packets.ErrInvalidMessageID)
+		}
+	}
+	return nil
+}
+
 // ackFunc acknowledges a packet
 // WARNING sendAck may be called at any time (even after the connection is dead). At the time of writing ACK sent after
 // connection loss will be dropped (this is not ideal)
@@ -488,12 +534,20 @@ func ackFunc(sendAck func(*PacketAndToken), persist Store, packet *packets.Publi
 	return func() {
 		switch packet.Qos {
 		case 2:
+			if packet.MessageID == 0 {
+				logger.Error("cannot acknowledge QoS 2 publish with message ID 0", slog.String("component", string(NET)))
+				return
+			}
 			pr := packets.NewControlPacket(packets.Pubrec).(*packets.PubrecPacket)
 			pr.MessageID = packet.MessageID
 			logger.Debug("putting pubrec msg on obound", slog.String("component", string(NET)))
 			sendAck(&PacketAndToken{p: pr, t: nil})
 			logger.Debug("done putting pubrec msg on obound", slog.String("component", string(NET)))
 		case 1:
+			if packet.MessageID == 0 {
+				logger.Error("cannot acknowledge QoS 1 publish with message ID 0", slog.String("component", string(NET)))
+				return
+			}
 			pa := packets.NewControlPacket(packets.Puback).(*packets.PubackPacket)
 			pa.MessageID = packet.MessageID
 			logger.Debug("putting puback msg on obound", slog.String("component", string(NET)))

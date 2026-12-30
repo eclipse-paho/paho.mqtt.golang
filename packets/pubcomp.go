@@ -33,12 +33,15 @@ func (pc *PubcompPacket) String() string {
 }
 
 func (pc *PubcompPacket) Write(w io.Writer) error {
-	var err error
+	mid, err := encodeMessageID(Pubcomp, pc.MessageID)
+	if err != nil {
+		return err
+	}
 	packet, err := pc.FixedHeader.pack(2)
 	if err != nil {
 		return err
 	}
-	packet.Write(encodeUint16(pc.MessageID))
+	packet.Write(mid)
 	_, err = packet.WriteTo(w)
 
 	return err
@@ -48,7 +51,7 @@ func (pc *PubcompPacket) Write(w io.Writer) error {
 // header has been read
 func (pc *PubcompPacket) Unpack(b io.Reader) error {
 	var err error
-	pc.MessageID, err = decodeUint16(b)
+	pc.MessageID, err = decodeMessageID(Pubcomp, b)
 	if err != nil {
 		return err
 	}

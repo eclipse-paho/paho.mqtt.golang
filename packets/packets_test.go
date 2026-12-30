@@ -337,23 +337,42 @@ func TestSubackReturnCodes(t *testing.T) {
 }
 
 func TestPackUnpackControlPackets(t *testing.T) {
-	// The UNSUBSCRIBE payload requires at least one topic filter (MQTT-3.10.3-2),
-	// so the round-trip fixture cannot use the zero-value packet with no topics.
+	// MQTT-2.3.1-1 requires a non-zero packet identifier for packets that carry
+	// one, and MQTT-3.10.3-2 requires UNSUBSCRIBE to contain at least one topic
+	// filter, so those round-trip fixtures cannot use zero-value packets.
+	publishQoS1 := NewControlPacket(Publish).(*PublishPacket)
+	publishQoS1.Qos = 1
+	publishQoS1.MessageID = 0x1234
+	puback := NewControlPacket(Puback).(*PubackPacket)
+	puback.MessageID = 0x1234
+	pubrec := NewControlPacket(Pubrec).(*PubrecPacket)
+	pubrec.MessageID = 0x1234
+	pubrel := NewControlPacket(Pubrel).(*PubrelPacket)
+	pubrel.MessageID = 0x1234
+	pubcomp := NewControlPacket(Pubcomp).(*PubcompPacket)
+	pubcomp.MessageID = 0x1234
+	subscribe := NewControlPacket(Subscribe).(*SubscribePacket)
+	subscribe.MessageID = 0x1234
+	suback := NewControlPacket(Suback).(*SubackPacket)
+	suback.MessageID = 0x1234
 	unsubscribe := NewControlPacket(Unsubscribe).(*UnsubscribePacket)
 	unsubscribe.MessageID = 0x1234
 	unsubscribe.Topics = []string{"a/b"}
+	unsuback := NewControlPacket(Unsuback).(*UnsubackPacket)
+	unsuback.MessageID = 0x1234
 	packets := []ControlPacket{
 		NewControlPacket(Connect).(*ConnectPacket),
 		NewControlPacket(Connack).(*ConnackPacket),
 		NewControlPacket(Publish).(*PublishPacket),
-		NewControlPacket(Puback).(*PubackPacket),
-		NewControlPacket(Pubrec).(*PubrecPacket),
-		NewControlPacket(Pubrel).(*PubrelPacket),
-		NewControlPacket(Pubcomp).(*PubcompPacket),
-		NewControlPacket(Subscribe).(*SubscribePacket),
-		NewControlPacket(Suback).(*SubackPacket),
+		publishQoS1,
+		puback,
+		pubrec,
+		pubrel,
+		pubcomp,
+		subscribe,
+		suback,
 		unsubscribe,
-		NewControlPacket(Unsuback).(*UnsubackPacket),
+		unsuback,
 		NewControlPacket(Pingreq).(*PingreqPacket),
 		NewControlPacket(Pingresp).(*PingrespPacket),
 		NewControlPacket(Disconnect).(*DisconnectPacket),
@@ -790,5 +809,298 @@ func TestReadPacketRejectsUnreadBodyBytes(t *testing.T) {
 
 	if _, err := ReadPacket(bytes.NewReader(wire)); !errors.Is(err, ErrUnexpectedBodyData) {
 		t.Errorf("error = %v, want ErrUnexpectedBodyData", err)
+	}
+}
+
+func TestRejectZeroMessageIDOnDecode(t *testing.T) {
+	t.Run("publish_qos0_allows_zero_message_id", func(t *testing.T) {
+		body := []byte{0x00, 0x01, 'a', 'h', 'i'}
+		wire := append([]byte{0x30, byte(len(body))}, body...)
+
+		pkt, err := ReadPacket(bytes.NewReader(wire))
+		if err != nil {
+			t.Fatalf("ReadPacket(PUBLISH QoS 0) returned unexpected error: %v", err)
+		}
+		pub, ok := pkt.(*PublishPacket)
+		if !ok {
+			t.Fatalf("ReadPacket returned %T, want *PublishPacket", pkt)
+		}
+		if pub.Qos != 0 || pub.MessageID != 0 || pub.TopicName != "a" || string(pub.Payload) != "hi" {
+			t.Fatalf("unexpected PUBLISH QoS 0 packet: %+v", pub)
+		}
+
+		direct := &PublishPacket{FixedHeader: FixedHeader{MessageType: Publish, Qos: 0, RemainingLength: len(body)}}
+		if err := direct.Unpack(bytes.NewReader(body)); err != nil {
+			t.Fatalf("Unpack(PUBLISH QoS 0) returned unexpected error: %v", err)
+		}
+		if direct.MessageID != 0 || direct.TopicName != "a" || string(direct.Payload) != "hi" {
+			t.Fatalf("unexpected unpacked PUBLISH QoS 0 packet: %+v", direct)
+		}
+	})
+
+	cases := []struct {
+		name      string
+		header    byte
+		buildBody func(id uint16) []byte
+	}{
+		{
+			name:   "publish_qos1",
+			header: 0x32,
+			buildBody: func(id uint16) []byte {
+				return append(append([]byte{0x00, 0x01, 'a'}, encodeUint16(id)...), 'h', 'i')
+			},
+		},
+		{
+			name:   "publish_qos2",
+			header: 0x34,
+			buildBody: func(id uint16) []byte {
+				return append(append([]byte{0x00, 0x01, 'a'}, encodeUint16(id)...), 'h', 'i')
+			},
+		},
+		{
+			name:      "puback",
+			header:    0x40,
+			buildBody: encodeUint16,
+		},
+		{
+			name:      "pubrec",
+			header:    0x50,
+			buildBody: encodeUint16,
+		},
+		{
+			name:      "pubrel",
+			header:    0x62,
+			buildBody: encodeUint16,
+		},
+		{
+			name:      "pubcomp",
+			header:    0x70,
+			buildBody: encodeUint16,
+		},
+		{
+			name:   "subscribe",
+			header: 0x82,
+			buildBody: func(id uint16) []byte {
+				return append(encodeUint16(id), 0x00, 0x01, 'a', 0x01)
+			},
+		},
+		{
+			name:   "suback",
+			header: 0x90,
+			buildBody: func(id uint16) []byte {
+				return append(encodeUint16(id), 0x01)
+			},
+		},
+		{
+			name:   "unsubscribe",
+			header: 0xa2,
+			buildBody: func(id uint16) []byte {
+				return append(encodeUint16(id), 0x00, 0x01, 'a')
+			},
+		},
+		{
+			name:      "unsuback",
+			header:    0xb0,
+			buildBody: encodeUint16,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			zeroBody := tc.buildBody(0)
+			fh := FixedHeader{
+				MessageType:     tc.header >> 4,
+				Dup:             (tc.header>>3)&0x01 > 0,
+				Qos:             (tc.header >> 1) & 0x03,
+				Retain:          tc.header&0x01 > 0,
+				RemainingLength: len(zeroBody),
+			}
+
+			t.Run("Unpack_zero", func(t *testing.T) {
+				cp, err := NewControlPacketWithHeader(fh)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cp.Unpack(bytes.NewReader(zeroBody)); !errors.Is(err, ErrInvalidMessageID) {
+					t.Fatalf("Unpack with MessageID 0: error = %v, want ErrInvalidMessageID", err)
+				}
+			})
+
+			t.Run("ReadPacket_zero", func(t *testing.T) {
+				wire := append([]byte{tc.header, byte(len(zeroBody))}, zeroBody...)
+				wire = append(wire, 0xd0, 0x00) // Following PINGRESP must remain framed.
+				reader := bytes.NewReader(wire)
+				pkt, err := ReadPacket(reader)
+				if !errors.Is(err, ErrInvalidMessageID) {
+					t.Fatalf("ReadPacket with MessageID 0: error = %v, want ErrInvalidMessageID", err)
+				}
+				if pkt != nil {
+					t.Fatalf("ReadPacket with MessageID 0 returned packet %T, want nil", pkt)
+				}
+				next, err := ReadPacket(reader)
+				if err != nil {
+					t.Fatalf("reading following packet failed: %v", err)
+				}
+				if _, ok := next.(*PingrespPacket); !ok {
+					t.Fatalf("following packet = %T, want *PingrespPacket", next)
+				}
+			})
+
+			for _, id := range []uint16{1, 0xffff} {
+				validBody := tc.buildBody(id)
+				validWire := append([]byte{tc.header, byte(len(validBody))}, validBody...)
+				pkt, err := ReadPacket(bytes.NewReader(validWire))
+				if err != nil {
+					t.Fatalf("ReadPacket with MessageID %d failed: %v", id, err)
+				}
+				if got := pkt.Details().MessageID; got != id {
+					t.Errorf("ReadPacket MessageID = %d, want %d", got, id)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectZeroMessageIDOnWrite(t *testing.T) {
+	t.Run("publish_qos0_allows_zero_message_id", func(t *testing.T) {
+		pub := NewControlPacket(Publish).(*PublishPacket)
+		pub.Qos = 0
+		pub.TopicName = "a"
+		pub.Payload = []byte("hi")
+
+		var buf bytes.Buffer
+		if err := pub.Write(&buf); err != nil {
+			t.Fatalf("Write(PUBLISH QoS 0) failed: %v", err)
+		}
+		pkt, err := ReadPacket(&buf)
+		if err != nil {
+			t.Fatalf("ReadPacket(PUBLISH QoS 0) failed: %v", err)
+		}
+		got := pkt.(*PublishPacket)
+		if got.Qos != 0 || got.MessageID != 0 || got.TopicName != "a" || string(got.Payload) != "hi" {
+			t.Fatalf("round-tripped PUBLISH QoS 0 = %+v", got)
+		}
+	})
+
+	cases := []struct {
+		name  string
+		build func(id uint16) ControlPacket
+	}{
+		{
+			name: "publish_qos1",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Publish).(*PublishPacket)
+				p.Qos = 1
+				p.TopicName = "a"
+				p.MessageID = id
+				p.Payload = []byte("hi")
+				return p
+			},
+		},
+		{
+			name: "publish_qos2",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Publish).(*PublishPacket)
+				p.Qos = 2
+				p.TopicName = "a"
+				p.MessageID = id
+				p.Payload = []byte("hi")
+				return p
+			},
+		},
+		{
+			name: "puback",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Puback).(*PubackPacket)
+				p.MessageID = id
+				return p
+			},
+		},
+		{
+			name: "pubrec",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Pubrec).(*PubrecPacket)
+				p.MessageID = id
+				return p
+			},
+		},
+		{
+			name: "pubrel",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Pubrel).(*PubrelPacket)
+				p.MessageID = id
+				return p
+			},
+		},
+		{
+			name: "pubcomp",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Pubcomp).(*PubcompPacket)
+				p.MessageID = id
+				return p
+			},
+		},
+		{
+			name: "subscribe",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Subscribe).(*SubscribePacket)
+				p.MessageID = id
+				p.Topics = []string{"a"}
+				p.Qoss = []byte{1}
+				return p
+			},
+		},
+		{
+			name: "suback",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Suback).(*SubackPacket)
+				p.MessageID = id
+				p.ReturnCodes = []byte{1}
+				return p
+			},
+		},
+		{
+			name: "unsubscribe",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Unsubscribe).(*UnsubscribePacket)
+				p.MessageID = id
+				p.Topics = []string{"a"}
+				return p
+			},
+		},
+		{
+			name: "unsuback",
+			build: func(id uint16) ControlPacket {
+				p := NewControlPacket(Unsuback).(*UnsubackPacket)
+				p.MessageID = id
+				return p
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := tc.build(0).Write(&buf); !errors.Is(err, ErrInvalidMessageID) {
+				t.Fatalf("Write with MessageID 0: error = %v, want ErrInvalidMessageID", err)
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("Write with MessageID 0 wrote %d bytes (%x), want 0", buf.Len(), buf.Bytes())
+			}
+
+			for _, id := range []uint16{1, 0xffff} {
+				buf.Reset()
+				if err := tc.build(id).Write(&buf); err != nil {
+					t.Fatalf("Write with MessageID %d failed: %v", id, err)
+				}
+				pkt, err := ReadPacket(&buf)
+				if err != nil {
+					t.Fatalf("ReadPacket after Write(%d) failed: %v", id, err)
+				}
+				if got := pkt.Details().MessageID; got != id {
+					t.Errorf("round-tripped MessageID = %d, want %d", got, id)
+				}
+			}
+		})
 	}
 }

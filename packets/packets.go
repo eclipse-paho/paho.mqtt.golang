@@ -109,6 +109,7 @@ var (
 	ErrorProtocolViolation            = errors.New("protocol Violation")
 	ErrPacketTooLarge                 = errors.New("incoming packet exceeds configured maximum size")
 	ErrUnexpectedBodyData             = errors.New("unexpected data at end of packet body")
+	ErrInvalidMessageID               = errors.New("message ID must be non-zero")
 )
 
 // ConnErrors is a map of the errors codes constants for Connect()
@@ -359,6 +360,33 @@ func encodeUint16(num uint16) []byte {
 	bytesResult := make([]byte, 2)
 	binary.BigEndian.PutUint16(bytesResult, num)
 	return bytesResult
+}
+
+// validateMessageID checks that a packet carrying a Packet Identifier has a
+// non-zero ID as required by MQTT 3.1.1 section 2.3.1 [MQTT-2.3.1-1].
+func validateMessageID(packetType byte, id uint16) error {
+	if id == 0 {
+		return fmt.Errorf("%w: %s packet requires a non-zero message ID", ErrInvalidMessageID, PacketNames[packetType])
+	}
+	return nil
+}
+
+func decodeMessageID(packetType byte, b io.Reader) (uint16, error) {
+	id, err := decodeUint16(b)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateMessageID(packetType, id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func encodeMessageID(packetType byte, id uint16) ([]byte, error) {
+	if err := validateMessageID(packetType, id); err != nil {
+		return nil, err
+	}
+	return encodeUint16(id), nil
 }
 
 func encodeString(field string) []byte {

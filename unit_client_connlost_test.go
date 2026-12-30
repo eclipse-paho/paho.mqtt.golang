@@ -273,3 +273,152 @@ func Test_commsErrorsStillLoggedAtError(t *testing.T) {
 		t.Fatalf("want 2 error records, got %d:\n%s", n, got)
 	}
 }
+
+// Regression test for https://github.com/eclipse-paho/paho.mqtt.golang/issues/766.
+// Incoming packets carrying the reserved Message ID 0 must terminate the connection
+// with a protocol error without delivering messages, completing tokens, persisting
+// ID 0, or emitting PUBACK(0)/PUBREC(0)/PUBREL(0)/PUBCOMP(0).
+func Test_client_rejectsZeroMessageIDPackets(t *testing.T) {
+	cases := []struct {
+		name      string
+		wire      []byte
+		subscribe bool
+	}{
+		{name: "suback", wire: []byte{0x90, 0x03, 0x00, 0x00, 0x00}, subscribe: true},
+		{name: "unsuback", wire: []byte{0xb0, 0x02, 0x00, 0x00}},
+		{name: "publish_qos1", wire: []byte{0x32, 0x07, 0x00, 0x01, 'a', 0x00, 0x00, 'h', 'i'}},
+		{name: "publish_qos2", wire: []byte{0x34, 0x07, 0x00, 0x01, 'a', 0x00, 0x00, 'h', 'i'}},
+		{name: "puback", wire: []byte{0x40, 0x02, 0x00, 0x00}},
+		{name: "pubrec", wire: []byte{0x50, 0x02, 0x00, 0x00}},
+		{name: "pubrel", wire: []byte{0x62, 0x02, 0x00, 0x00}},
+		{name: "pubcomp", wire: []byte{0x70, 0x02, 0x00, 0x00}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const timeout = 2 * time.Second
+			lost := make(chan error, 1)
+			brokerDone := make(chan error, 1)
+			sendMalformed := make(chan struct{})
+			receivedMsg := make(chan Message, 1)
+			store := NewMemoryStore()
+
+			opts := NewClientOptions().AddBroker("tcp://unused:1883").
+				SetProtocolVersion(4).
+				SetAutoReconnect(false).
+				SetKeepAlive(0).
+				SetConnectTimeout(timeout).
+				SetStore(store).
+				SetDefaultPublishHandler(func(_ Client, m Message) {
+					receivedMsg <- m
+				}).
+				SetConnectionLostHandler(func(_ Client, err error) {
+					lost <- err
+				})
+
+			opts.SetCustomOpenConnectionFn(func(_ *url.URL, _ ClientOptions) (net.Conn, error) {
+				clientConn, brokerConn := net.Pipe()
+				t.Cleanup(func() { clientConn.Close(); brokerConn.Close() })
+				go func() {
+					brokerDone <- func() error {
+						defer brokerConn.Close()
+						if err := brokerConn.SetDeadline(time.Now().Add(timeout)); err != nil {
+							return err
+						}
+						pkt, err := packets.ReadPacket(brokerConn)
+						if err != nil {
+							return err
+						}
+						if _, ok := pkt.(*packets.ConnectPacket); !ok {
+							return fmt.Errorf("expected CONNECT, got %T", pkt)
+						}
+						connack := packets.NewControlPacket(packets.Connack).(*packets.ConnackPacket)
+						if err := connack.Write(brokerConn); err != nil {
+							return err
+						}
+						if tc.subscribe {
+							pkt, err = packets.ReadPacket(brokerConn)
+							if err != nil {
+								return err
+							}
+							if _, ok := pkt.(*packets.SubscribePacket); !ok {
+								return fmt.Errorf("expected SUBSCRIBE, got %T", pkt)
+							}
+						} else {
+							<-sendMalformed
+						}
+						if _, err := brokerConn.Write(tc.wire); err != nil {
+							return err
+						}
+						// Client must close the connection without writing any response packet.
+						buf := make([]byte, 64)
+						n, err := brokerConn.Read(buf)
+						if n > 0 {
+							return fmt.Errorf("client unexpectedly wrote %d bytes (%x) in response to MessageID 0 packet", n, buf[:n])
+						}
+						if !errors.Is(err, io.EOF) {
+							return fmt.Errorf("expected EOF after malformed packet, got %v", err)
+						}
+						return nil
+					}()
+				}()
+				return clientConn, nil
+			})
+
+			c := NewClient(opts).(*client)
+			defer c.Disconnect(100)
+			if token := c.Connect(); !token.WaitTimeout(timeout) || token.Error() != nil {
+				t.Fatalf("connect failed: %v", token.Error())
+			}
+
+			var subToken *SubscribeToken
+			if tc.subscribe {
+				subToken = c.Subscribe("a", 1, nil).(*SubscribeToken)
+			} else {
+				close(sendMalformed)
+			}
+
+			select {
+			case err := <-lost:
+				if !errors.Is(err, packets.ErrInvalidMessageID) {
+					t.Fatalf("connection lost error = %v, want packets.ErrInvalidMessageID", err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("client did not close connection after receiving MessageID 0 packet")
+			}
+
+			if subToken != nil {
+				if !subToken.WaitTimeout(timeout) {
+					t.Fatal("subscribe token did not fail after connection loss")
+				}
+				if subToken.Error() == nil {
+					t.Fatal("subscribe token unexpectedly succeeded on SUBACK(0)")
+				}
+				if len(subToken.Result()) != 0 {
+					t.Fatalf("subscribe token populated results on SUBACK(0): %v", subToken.Result())
+				}
+			}
+
+			select {
+			case m := <-receivedMsg:
+				t.Fatalf("message handler unexpectedly invoked for MessageID 0 packet: %+v", m)
+			default:
+			}
+
+			for _, key := range store.All() {
+				if key == "i.0" || key == "o.0" {
+					t.Fatalf("store persisted MessageID 0 under key %q", key)
+				}
+			}
+
+			select {
+			case err := <-brokerDone:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("broker goroutine did not finish")
+			}
+		})
+	}
+}
