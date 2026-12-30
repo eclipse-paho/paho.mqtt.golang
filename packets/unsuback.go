@@ -33,12 +33,15 @@ func (ua *UnsubackPacket) String() string {
 }
 
 func (ua *UnsubackPacket) Write(w io.Writer) error {
-	var err error
+	mid, err := encodeMessageID(Unsuback, ua.MessageID)
+	if err != nil {
+		return err
+	}
 	packet, err := ua.FixedHeader.pack(2)
 	if err != nil {
 		return err
 	}
-	packet.Write(encodeUint16(ua.MessageID))
+	packet.Write(mid)
 	_, err = packet.WriteTo(w)
 
 	return err
@@ -48,7 +51,7 @@ func (ua *UnsubackPacket) Write(w io.Writer) error {
 // header has been read
 func (ua *UnsubackPacket) Unpack(b io.Reader) error {
 	var err error
-	ua.MessageID, err = decodeUint16(b)
+	ua.MessageID, err = decodeMessageID(Unsuback, b)
 	if err != nil {
 		return err
 	}

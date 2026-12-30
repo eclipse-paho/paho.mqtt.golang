@@ -40,8 +40,11 @@ func (sa *SubackPacket) String() string {
 
 func (sa *SubackPacket) Write(w io.Writer) error {
 	var body bytes.Buffer
-	var err error
-	body.Write(encodeUint16(sa.MessageID))
+	mid, err := encodeMessageID(Suback, sa.MessageID)
+	if err != nil {
+		return err
+	}
+	body.Write(mid)
 	body.Write(sa.ReturnCodes)
 	packet, err := sa.FixedHeader.pack(body.Len())
 	if err != nil {
@@ -58,7 +61,7 @@ func (sa *SubackPacket) Write(w io.Writer) error {
 func (sa *SubackPacket) Unpack(b io.Reader) error {
 	var qosBuffer bytes.Buffer
 	var err error
-	sa.MessageID, err = decodeUint16(b)
+	sa.MessageID, err = decodeMessageID(Suback, b)
 	if err != nil {
 		return err
 	}

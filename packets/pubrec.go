@@ -33,12 +33,15 @@ func (pr *PubrecPacket) String() string {
 }
 
 func (pr *PubrecPacket) Write(w io.Writer) error {
-	var err error
+	mid, err := encodeMessageID(Pubrec, pr.MessageID)
+	if err != nil {
+		return err
+	}
 	packet, err := pr.FixedHeader.pack(2)
 	if err != nil {
 		return err
 	}
-	packet.Write(encodeUint16(pr.MessageID))
+	packet.Write(mid)
 	_, err = packet.WriteTo(w)
 
 	return err
@@ -48,7 +51,7 @@ func (pr *PubrecPacket) Write(w io.Writer) error {
 // header has been read
 func (pr *PubrecPacket) Unpack(b io.Reader) error {
 	var err error
-	pr.MessageID, err = decodeUint16(b)
+	pr.MessageID, err = decodeMessageID(Pubrec, b)
 	if err != nil {
 		return err
 	}

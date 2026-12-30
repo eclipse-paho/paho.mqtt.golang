@@ -57,7 +57,11 @@ func (u *UnsubscribePacket) Write(w io.Writer) error {
 	if err := u.Validate(); err != nil {
 		return err
 	}
-	body.Write(encodeUint16(u.MessageID))
+	mid, err := encodeMessageID(Unsubscribe, u.MessageID)
+	if err != nil {
+		return err
+	}
+	body.Write(mid)
 	for _, topic := range u.Topics {
 		body.Write(encodeString(topic))
 	}
@@ -75,7 +79,7 @@ func (u *UnsubscribePacket) Write(w io.Writer) error {
 // header has been read
 func (u *UnsubscribePacket) Unpack(b io.Reader) error {
 	var err error
-	u.MessageID, err = decodeUint16(b)
+	u.MessageID, err = decodeMessageID(Unsubscribe, b)
 	if err != nil {
 		return err
 	}

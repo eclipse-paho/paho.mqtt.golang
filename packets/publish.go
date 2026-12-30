@@ -53,7 +53,11 @@ func (p *PublishPacket) Write(w io.Writer) error {
 
 	body.Write(encodeString(p.TopicName))
 	if p.Qos > 0 {
-		body.Write(encodeUint16(p.MessageID))
+		mid, err := encodeMessageID(Publish, p.MessageID)
+		if err != nil {
+			return err
+		}
+		body.Write(mid)
 	}
 	packet, err := p.FixedHeader.pack(body.Len() + len(p.Payload))
 	if err != nil {
@@ -77,7 +81,7 @@ func (p *PublishPacket) Unpack(b io.Reader) error {
 	}
 
 	if p.Qos > 0 {
-		p.MessageID, err = decodeUint16(b)
+		p.MessageID, err = decodeMessageID(Publish, b)
 		if err != nil {
 			return err
 		}

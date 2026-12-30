@@ -33,12 +33,15 @@ func (pa *PubackPacket) String() string {
 }
 
 func (pa *PubackPacket) Write(w io.Writer) error {
-	var err error
+	mid, err := encodeMessageID(Puback, pa.MessageID)
+	if err != nil {
+		return err
+	}
 	packet, err := pa.FixedHeader.pack(2)
 	if err != nil {
 		return err
 	}
-	packet.Write(encodeUint16(pa.MessageID))
+	packet.Write(mid)
 	_, err = packet.WriteTo(w)
 
 	return err
@@ -48,7 +51,7 @@ func (pa *PubackPacket) Write(w io.Writer) error {
 // header has been read
 func (pa *PubackPacket) Unpack(b io.Reader) error {
 	var err error
-	pa.MessageID, err = decodeUint16(b)
+	pa.MessageID, err = decodeMessageID(Puback, b)
 	if err != nil {
 		return err
 	}
