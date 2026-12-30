@@ -19,12 +19,18 @@
 package mqtt
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
+	"net/url"
 	"testing"
 	"time"
+
+	"github.com/eclipse/paho.mqtt.golang/packets"
 )
 
 func init() {
@@ -176,6 +182,57 @@ func Test_PublishQoS0NotConnected(t *testing.T) {
 			}
 			if token.Error() != nil {
 				t.Fatalf("unexpected error: %v", token.Error())
+			}
+		})
+	}
+}
+
+func Test_attemptConnection_connackReturnCodes(t *testing.T) {
+	for _, tc := range []struct {
+		rc   byte
+		want error
+	}{
+		{packets.Accepted, nil},
+		{packets.ErrRefusedNotAuthorised, packets.ErrorRefusedNotAuthorised},
+		{0x06, packets.ErrorProtocolViolation},
+		{packets.ErrNetworkError, packets.ErrorProtocolViolation},
+		{packets.ErrProtocolViolation, packets.ErrorProtocolViolation},
+	} {
+		t.Run(fmt.Sprintf("rc_%02x", tc.rc), func(t *testing.T) {
+			const timeout = 2 * time.Second
+			brokerDone := make(chan error, 1)
+			opts := NewClientOptions().AddBroker("tcp://unused:1883").
+				SetProtocolVersion(4).SetConnectTimeout(timeout)
+			opts.SetCustomOpenConnectionFn(func(_ *url.URL, _ ClientOptions) (net.Conn, error) {
+				clientConn, brokerConn := net.Pipe()
+				t.Cleanup(func() { clientConn.Close(); brokerConn.Close() })
+				go func() {
+					brokerDone <- func() error {
+						defer brokerConn.Close()
+						if err := brokerConn.SetDeadline(time.Now().Add(timeout)); err != nil {
+							return err
+						}
+						packet, err := packets.ReadPacket(brokerConn)
+						if err != nil {
+							return err
+						}
+						if _, ok := packet.(*packets.ConnectPacket); !ok {
+							return fmt.Errorf("expected CONNECT, got %v", packet)
+						}
+						connack := packets.NewControlPacket(packets.Connack).(*packets.ConnackPacket)
+						connack.ReturnCode = tc.rc
+						return connack.Write(brokerConn)
+					}()
+				}()
+				return clientConn, nil
+			})
+			c := NewClient(opts).(*client)
+			_, rc, _, err := c.attemptConnection(false, 0)
+			if err := <-brokerDone; err != nil {
+				t.Fatalf("broker: %v", err)
+			}
+			if rc != tc.rc || !errors.Is(err, tc.want) {
+				t.Errorf("got rc=0x%02x err=%v, want rc=0x%02x err=%v", rc, err, tc.rc, tc.want)
 			}
 		})
 	}

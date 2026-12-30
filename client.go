@@ -483,9 +483,13 @@ func (c *client) attemptConnection(isReconnect bool, attempt int) (net.Conn, byt
 		c.options.protocolVersionExplicit = true
 	} else {
 		// Maintain same error format as used previously
-		if rc != packets.ErrNetworkError { // mqtt error
-			err = packets.ConnErrors[rc]
-		} else { // network error (if this occurred in ConnectMQTT then err will be nil)
+		if err == nil { // mqtt error
+			if rc <= packets.ErrRefusedNotAuthorised {
+				err = packets.ConnErrors[rc]
+			} else { // reserved return code, including 0xFE and 0xFF sent by the broker
+				err = fmt.Errorf("%w: reserved CONNACK return code 0x%02x", packets.ErrorProtocolViolation, rc)
+			}
+		} else { // network error
 			err = fmt.Errorf("%w : %w", packets.ConnErrors[rc], err)
 		}
 	}
